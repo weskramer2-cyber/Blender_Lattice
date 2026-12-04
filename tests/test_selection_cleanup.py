@@ -93,7 +93,34 @@ def check_edges():
     print("PASS: two-edge aligned gap repaired; long gap, loop, corner, and lone mark preserved", flush=True)
 
 
+def check_thin_face_cleanup():
+    mesh, face, _ = grid(20, 16)
+    rectangle = {face(x, y) for x in range(3, 17) for y in range(3, 13)}
+    notch = {face(8, y) for y in range(7, 13)}
+    dirty = rectangle - notch
+    planned, _ = plan_cleanup(mesh, dirty, [], 1.5)
+    assert planned == rectangle, planned ^ rectangle
+    assert plan_cleanup(mesh, planned, [], 1.5)[0] == planned
+    wide = {face(x, y) for x in (8, 9) for y in range(7, 13)}
+    wide_result = plan_cleanup(mesh, rectangle - wide, [], 1.5)[0]
+    assert wide_result == rectangle - wide
+    print("PASS: narrow notch restored through its open mouth, wider notch retained", flush=True)
+
+    mesh, face, edge = grid(16, 14)
+    rectangle = {face(x, y) for x in range(3, 12) for y in range(3, 8)}
+    strip = {face(x, 8) for x in range(3, 12)}
+    rails = {edge(x, 9) for x in range(3, 12)}
+    stretch = Matrix.Diagonal((10.0, 1.0, 1.0, 1.0))
+    assert plan_cleanup(mesh, rectangle, [], 1.5, stretch)[0] == rectangle
+    planned, edges = plan_cleanup(mesh, rectangle, [], 1.5, stretch, support_edge_ids=rails)
+    assert planned == rectangle | strip and not edges
+    assert plan_cleanup(mesh, planned, [], 1.5, stretch, support_edge_ids=rails)[0] == planned
+    assert plan_cleanup(mesh, rectangle, [], 0.9, stretch, support_edge_ids=rails)[0] == rectangle
+    print("PASS: rail-supported strip respects transverse physical width on stretched faces", flush=True)
+
+
 if __name__ == "__main__":
     check_faces()
     check_fold()
     check_edges()
+    check_thin_face_cleanup()

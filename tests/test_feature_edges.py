@@ -12,7 +12,8 @@ from mathutils import Matrix
 root = Path(sys.argv[sys.argv.index("--") + 1]) if "--" in sys.argv else Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(root))
 from blender_lattice.feature_edges import (
-    detect_feature_edges, marked_edge_indices, marked_edge_vertices, set_edge_marks,
+    clear_edge_marks, detect_feature_edges, excluded_edge_indices, manual_edge_indices,
+    marked_edge_indices, marked_edge_vertices, set_edge_marks, set_manual_edge_marks,
 )
 from blender_lattice.demo import _outline_points, create_breastplate
 
@@ -32,6 +33,15 @@ def check_cube():
     assert set_edge_marks(mesh, [min(sharp)]) == 1
     assert marked_edge_indices(mesh) == sharp
     assert set_edge_marks(mesh, sharp, marked=False) == 12
+    first = min(sharp)
+    assert set_manual_edge_marks(mesh, {first}) == 1
+    assert marked_edge_indices(mesh) == manual_edge_indices(mesh) == {first}
+    assert set_manual_edge_marks(mesh, {first}, marked=False) == 1
+    assert not marked_edge_indices(mesh) and not manual_edge_indices(mesh)
+    assert excluded_edge_indices(mesh) == {first}
+    clear_edge_marks(mesh)
+    assert not excluded_edge_indices(mesh)
+
     edit = bmesh.new()
     edit.from_mesh(mesh)
     bmesh.ops.triangulate(edit, faces=list(edit.faces))

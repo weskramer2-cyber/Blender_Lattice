@@ -9,7 +9,7 @@ from mathutils import Vector
 from mathutils.bvhtree import BVHTree
 
 from . import preview
-from .feature_edges import set_edge_marks
+from .feature_edges import set_manual_edge_marks
 from .solid_faces import PRESERVE_ATTRIBUTE
 from .surface_regions import linked_surface_faces as linked_face_indices
 
@@ -247,7 +247,7 @@ class LATTICE_OT_pick_solid_region(bpy.types.Operator):
                                                   normal_matrix, settings.prepare_normal_smoothing)
                 count = set_face_marks(source.data, indices, marked)
             else:
-                count = set_edge_marks(source.data, {index}, marked)
+                count = set_manual_edge_marks(source.data, {index}, marked)
         except ValueError as error:
             self.report({"WARNING"}, str(error))
             return {"RUNNING_MODAL"}

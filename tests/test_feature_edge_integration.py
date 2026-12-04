@@ -56,9 +56,11 @@ def check_preparation(context, source, settings):
 
     preparation = preview.preparation_state(context, source)
     assert preparation.edge_count == len(pairs)
-    assert np.allclose(preparation.geometries["edges"], [
+    expected_edges = np.asarray([
         source.matrix_world @ source.data.vertices[i].co for pair in pairs for i in pair
-    ], atol=1e-6)
+    ], dtype=np.float32)
+    lifts = np.linalg.norm(preparation.geometries["edges"] - expected_edges, axis=1)
+    assert np.allclose(lifts, 0.0001, atol=2e-7)
     assert set(context.scene.objects) == scene_objects
     assert source.data == original_mesh and context.active_object == source
     attribute = source.data.attributes[FEATURE_ATTRIBUTE]
@@ -91,7 +93,9 @@ def check_plan(context, source, settings):
     assert displayed is not None and not stale
     assert displayed.edge_count == len(feature_beams)
     assert np.allclose(
-        displayed.geometries["edges"], preview.preparation_state(context, source).geometries["edges"], atol=1e-6,
+        displayed.geometries["edges"],
+        [stock.to_world @ stock.vertices[i] for pair in stock.feature_edges for i in pair],
+        atol=1e-6,
     )
     return len(feature_beams)
 

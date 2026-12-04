@@ -268,13 +268,24 @@ def update_preparation(context, source, settings):
     vertices = mesh.vertices
     mm_scale = 0.001 / context.scene.unit_settings.scale_length
     world = source.matrix_world
-    points = []
-    for triangle in mesh.loop_triangles if preserved else ():
-        if triangle.polygon_index in preserved:
-            a, b, c = (world @ vertices[i].co for i in triangle.vertices)
-            normal = (b - a).cross(c - a).normalized()
-            points.extend(v + normal * (0.08 * mm_scale) for v in (a, b, c))
-    edges = [world @ vertices[i].co for pair in edge_ids for i in pair]
+    normal_matrix = world.to_3x3().inverted_safe().transposed()
+    offset = 0.1 * mm_scale
+    lifted = {}
+
+    def overlay_vertex(index):
+        # Shared vertices keep the overlay watertight across triangle boundaries.
+        if index not in lifted:
+            vertex = vertices[index]
+            normal = (normal_matrix @ vertex.normal).normalized()
+            lifted[index] = world @ vertex.co + normal * offset
+        return lifted[index]
+
+    points = [
+        overlay_vertex(index)
+        for triangle in mesh.loop_triangles if triangle.polygon_index in preserved
+        for index in triangle.vertices
+    ] if preserved else []
+    edges = [overlay_vertex(i) for pair in edge_ids for i in pair]
     _PREPARATION = Preparation(
         context.scene.as_pointer(), source.as_pointer(), mesh.as_pointer(), len(preserved),
         len(edge_ids), {"solid": np.asarray(points, dtype=np.float32).reshape(-1, 3),
@@ -296,7 +307,8 @@ def _draw():
     source = _source(context.active_object)
     if source is None or not context.space_data.overlay.show_overlays:
         return
-    preparing = context.scene.lattice_settings.workflow_step == "PREPARE"
+    settings = context.scene.lattice_settings
+    preparing = settings.workflow_step == "PREPARE"
     if preparing:
         state = preparation_state(context, source)
     else:
@@ -314,7 +326,8 @@ def _draw():
             coords = state.geometries.get(kind)
             if coords is None or not len(coords):
                 continue
-            gpu.state.depth_test_set("LESS_EQUAL" if preparing and kind == "solid" else "NONE")
+            show_through = kind == "edges" and settings.show_hidden_edge_marks
+            gpu.state.depth_test_set("LESS_EQUAL" if preparing and not show_through else "NONE")
             mode = "TRIS" if kind == "solid" else "LINES"
             if kind not in state.batches:
                 name = "UNIFORM_COLOR" if mode == "TRIS" else "POLYLINE_UNIFORM_COLOR"

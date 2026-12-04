@@ -12,7 +12,7 @@ from bpy.props import (
 
 from .demo import create_breastplate
 from .engine import build_lattice, surface_net_enabled
-from .feature_edges import detect_feature_edges, marked_edge_indices, set_edge_marks
+from .feature_edges import clear_edge_marks, detect_feature_edges, excluded_edge_indices, set_edge_marks
 from . import preview
 from .preparation_ops import (
     LATTICE_OT_clean_selections, LATTICE_OT_prepare_mesh_copy, LATTICE_OT_show_original,
@@ -118,6 +118,10 @@ class LatticeSettings(bpy.types.PropertyGroup):
     feature_reach_mm: FloatProperty(
         name="Fillet Reach", min=0.0, soft_max=30.0, default=10.0, precision=2,
         description="Maximum cross-section distance in millimeters for detecting turns across rounded edges",
+    )
+    show_hidden_edge_marks: BoolProperty(
+        name="Show Hidden Edge Marks", default=False,
+        description="Show beam-edge marks on the back side through the stock in Prepare Solid",
     )
     use_edge_beams: BoolProperty(
         name="Include Marked Edges", default=True,
@@ -374,6 +378,7 @@ class LATTICE_OT_find_feature_edges(bpy.types.Operator):
         try:
             candidates = detect_feature_edges(source.data, settings.feature_angle, settings.feature_reach_mm,
                                               transform=transform)
+            candidates -= excluded_edge_indices(source.data)
             added = set_edge_marks(source.data, candidates)
         except (ValueError, RuntimeError) as exc:
             self.report({"ERROR"}, str(exc))
@@ -406,7 +411,7 @@ class LATTICE_OT_clear_preparation(bpy.types.Operator):
         if self.target == "FACE":
             set_face_marks(mesh, range(len(mesh.polygons)), marked=False)
         else:
-            set_edge_marks(mesh, marked_edge_indices(mesh), marked=False)
+            clear_edge_marks(mesh)
         preview.invalidate(context)
         preview.update_preparation(context, source, context.scene.lattice_settings)
         return {"FINISHED"}
@@ -497,6 +502,7 @@ def _draw_preparation(layout, context, source, settings):
     row.operator("lattice.clear_preparation", text="", icon="TRASH").target = "EDGE"
     edges.operator("lattice.pick_solid_region", text="Pick Edges").target = "EDGE"
     edges.prop(settings, "use_edge_beams")
+    edges.prop(settings, "show_hidden_edge_marks")
     if settings.use_edge_beams:
         edges.prop(settings, "edge_beam_diameter_mm", text="Diameter (mm)")
     if state is not None:

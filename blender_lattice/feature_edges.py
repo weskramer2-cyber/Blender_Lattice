@@ -6,22 +6,36 @@ import bmesh
 
 
 FEATURE_ATTRIBUTE = "lattice_beam_edge"
+_MANUAL_ATTRIBUTE = "lattice_beam_edge_manual"
+_EXCLUDED_ATTRIBUTE = "lattice_beam_edge_excluded"
 _MIN_ROUND_ANGLE = radians(0.75)
 _MAX_TRACE_STEPS = 32
 _RIDGE_ALIGNMENT = cos(radians(35))
 
 
-def _edge_attribute(mesh):
-    attribute = mesh.attributes.get(FEATURE_ATTRIBUTE)
+def _edge_attribute(mesh, name):
+    attribute = mesh.attributes.get(name)
     if attribute is not None and (attribute.domain != "EDGE" or attribute.data_type != "BOOLEAN"):
-        raise ValueError(f"{FEATURE_ATTRIBUTE} must be a Boolean edge attribute.")
+        raise ValueError(f"{name} must be a Boolean edge attribute.")
     return attribute
+
+
+def _marked_indices(mesh, name):
+    attribute = _edge_attribute(mesh, name)
+    return {index for index, flag in enumerate(attribute.data) if flag.value} if attribute else set()
 
 
 def marked_edge_indices(mesh):
     """Read saved edge marks in this mesh's index space, including evaluated meshes."""
-    attribute = _edge_attribute(mesh)
-    return {index for index, flag in enumerate(attribute.data) if flag.value} if attribute else set()
+    return _marked_indices(mesh, FEATURE_ATTRIBUTE)
+
+
+def manual_edge_indices(mesh):
+    return _marked_indices(mesh, _MANUAL_ATTRIBUTE)
+
+
+def excluded_edge_indices(mesh):
+    return _marked_indices(mesh, _EXCLUDED_ATTRIBUTE)
 
 
 def marked_edge_vertices(mesh):
@@ -29,27 +43,66 @@ def marked_edge_vertices(mesh):
     return [tuple(mesh.edges[i].vertices) for i in sorted(marked_edge_indices(mesh))]
 
 
-def set_edge_marks(mesh, edge_indices, marked=True):
-    """Set or clear only the requested edges on an Object Mode mesh."""
+def _edge_ids(mesh, edge_indices):
     indices = set(edge_indices)
     if any(index < 0 or index >= len(mesh.edges) for index in indices):
         raise ValueError("Feature edge index is outside the source mesh.")
+    return indices
+
+
+def _set_edge_flags(mesh, name, indices, marked):
     if not indices:
-        return 0
-    attribute = _edge_attribute(mesh)
+        return set()
+    attribute = _edge_attribute(mesh, name)
     if attribute is None:
         if not marked:
-            return 0
-        attribute = mesh.attributes.new(name=FEATURE_ATTRIBUTE, type="BOOLEAN", domain="EDGE")
-    count = 0
+            return set()
+        attribute = mesh.attributes.new(name=name, type="BOOLEAN", domain="EDGE")
+    changed = set()
     for index in indices:
         flag = attribute.data[index]
         if flag.value != marked:
             flag.value = marked
-            count += 1
-    if count:
+            changed.add(index)
+    return changed
+
+
+def set_edge_marks(mesh, edge_indices, marked=True):
+    """Set or clear the requested active beam marks without changing manual overrides."""
+    changed = _set_edge_flags(mesh, FEATURE_ATTRIBUTE, _edge_ids(mesh, edge_indices), marked)
+    if changed:
         mesh.update()
-    return count
+    return len(changed)
+
+
+def set_manual_edge_marks(mesh, edge_indices, marked=True):
+    """Remember picks and erasures so automatic tools respect them."""
+    indices = _edge_ids(mesh, edge_indices)
+    flags = ((FEATURE_ATTRIBUTE, marked), (_MANUAL_ATTRIBUTE, marked),
+             (_EXCLUDED_ATTRIBUTE, not marked))
+    for name, _ in flags:
+        _edge_attribute(mesh, name)
+    changed = set()
+    for name, enabled in flags:
+        changed.update(_set_edge_flags(mesh, name, indices, enabled))
+    if changed:
+        mesh.update()
+    return len(changed)
+
+
+def clear_edge_marks(mesh):
+    main = marked_edge_indices(mesh)
+    overrides = (_MANUAL_ATTRIBUTE, _EXCLUDED_ATTRIBUTE)
+    for name in overrides:
+        _edge_attribute(mesh, name)
+    changed = _set_edge_flags(mesh, FEATURE_ATTRIBUTE, main, False)
+    for name in overrides:
+        attribute = mesh.attributes.get(name)
+        if attribute is not None:
+            mesh.attributes.remove(attribute)
+            changed = True
+    if changed:
+        mesh.update()
 
 
 def _trace_turn(origin, tangent, first_face, first_edge, distance, epsilon):

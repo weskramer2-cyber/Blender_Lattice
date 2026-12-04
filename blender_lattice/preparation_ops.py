@@ -3,7 +3,7 @@
 import bpy
 
 from . import preview
-from .feature_edges import marked_edge_indices, set_edge_marks
+from .feature_edges import excluded_edge_indices, manual_edge_indices, marked_edge_indices, set_edge_marks
 from .mesh_preparation import prepare_mesh
 from .selection_cleanup import plan_cleanup
 from .solid_faces import PRESERVE_ATTRIBUTE
@@ -43,7 +43,7 @@ def _face_marks(mesh):
 class LATTICE_OT_clean_selections(bpy.types.Operator):
     bl_idname = "lattice.clean_selections"
     bl_label = "Clean Selections"
-    bl_description = "Fill small holes in face marks and close short aligned gaps in beam-edge marks"
+    bl_description = "Close narrow face gaps and regularize nearby beam-edge marks"
     bl_options = {"REGISTER", "UNDO"}
 
     @classmethod
@@ -57,13 +57,17 @@ class LATTICE_OT_clean_selections(bpy.types.Operator):
 
         try:
             old_faces = _face_marks(mesh) if settings.cleanup_target != "EDGE" else set()
-            old_edges = marked_edge_indices(mesh) if settings.cleanup_target != "FACE" else set()
+            rails = marked_edge_indices(mesh)
+            old_edges = rails if settings.cleanup_target != "FACE" else set()
             if not (old_faces or old_edges):
                 self.report({"INFO"}, "There are no marks for this cleanup target.")
                 return {"CANCELLED"}
             faces, edges = plan_cleanup(
                 mesh, old_faces, old_edges, settings.cleanup_size_mm,
                 transform=_mm_transform(context, source.matrix_world),
+                support_edge_ids=rails if settings.cleanup_target == "FACE" else None,
+                protected_edge_ids=manual_edge_indices(mesh) & old_edges if old_edges else (),
+                excluded_edge_ids=excluded_edge_indices(mesh) if old_edges else (),
             )
         except (ValueError, RuntimeError) as exc:
             self.report({"ERROR"}, str(exc))
@@ -72,7 +76,8 @@ class LATTICE_OT_clean_selections(bpy.types.Operator):
         added_faces, removed_faces = faces - old_faces, old_faces - faces
         added_edges, removed_edges = edges - old_edges, old_edges - edges
         if not (added_faces or removed_faces or added_edges or removed_edges):
-            self.report({"INFO"}, "The selections already meet this cleanup size.")
+            labels = {"BOTH": "face and edge", "FACE": "face", "EDGE": "edge"}
+            self.report({"INFO"}, f"No {labels[settings.cleanup_target]} changes found at {settings.cleanup_size_mm:g} mm.")
             return {"FINISHED"}
         set_face_marks(mesh, added_faces)
         set_face_marks(mesh, removed_faces, marked=False)
