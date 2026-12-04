@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "blender_lattice"
-version = "0.6.2"
+version = "0.6.3"
 name = "Blender Lattice"
 tagline = "Turn a mesh solid into a trimmed beam lattice"
 maintainer = "Blender Lattice contributors"

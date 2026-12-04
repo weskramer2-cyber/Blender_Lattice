@@ -587,18 +587,31 @@ def _gyroid_geometry(gyroid, beams):
     )
 
 
-def build_lattice(context, source, settings):
-    """Return a new, baked mesh without altering the source's geometry."""
+def build_lattice_steps(context, source, settings):
+    """Yield bake milestones and return the finished object."""
 
-    plan = prepare_lattice(context, source, settings)
+    yield 0.08, "Planning lattice…"
+    view_layer = context.view_layer
+    hidden = source.hide_get(view_layer=view_layer)
+    try:
+        if hidden:
+            source.hide_set(False, view_layer=view_layer)
+            view_layer.update()
+        plan = prepare_lattice(context, source, settings)
+    finally:
+        if hidden:
+            source.hide_set(True, view_layer=view_layer)
+            view_layer.update()
     stock = plan.stock
     voxel = plan.voxel
 
     collection = context.collection
+    scene_scale = 1000.0 * context.scene.unit_settings.scale_length
     work_objects = []
     work_meshes = []
     result = None
     result_mesh = None
+    finished = False
 
     def work_object(name, coordinates, polygons):
         mesh = _new_mesh(name, coordinates, polygons)
@@ -608,7 +621,14 @@ def build_lattice(context, source, settings):
         collection.objects.link(obj)
         return obj
 
+    def discard_work():
+        while work_objects:
+            bpy.data.objects.remove(work_objects.pop(), do_unlink=True)
+        while work_meshes:
+            bpy.data.meshes.remove(work_meshes.pop())
+
     try:
+        yield 0.30, "Building lattice geometry…"
         thin_wall = plan.gyroid is not None and plan.gyroid.thin_wall
         if plan.gyroid is not None:
             vertices, faces, voxel = _gyroid_geometry(plan.gyroid, plan.beams)
@@ -621,14 +641,22 @@ def build_lattice(context, source, settings):
                 context, beams, voxel, settings.mesh_method, settings.mesh_adaptivity,
             )
         work_meshes.append(volume_mesh)
+
+        edge_mesh = None
+        if thin_wall and plan.beams:
+            yield 0.50, "Building marked edge beams…"
+            edge_voxel = min(voxel, settings.edge_beam_diameter_mm / 3.0)
+            edge_mesh, _ = _mesh_beam_volume(context, plan.beams, edge_voxel, "AUTO", 0.15)
+            work_meshes.append(edge_mesh)
+
+        # Link the Boolean operands only while evaluating the trim so they do
+        # not draw in the viewport between milestones.
+        yield 0.64, "Fusing and trimming to the solid…"
         lattice = bpy.data.objects.new(volume_mesh.name, volume_mesh)
         work_objects.append(lattice)
         collection.objects.link(lattice)
         boundary = work_object("Lattice clipping solid", stock.vertices, stock.faces)
-        if thin_wall and plan.beams:
-            edge_voxel = min(voxel, settings.edge_beam_diameter_mm / 3.0)
-            edge_mesh, _ = _mesh_beam_volume(context, plan.beams, edge_voxel, "AUTO", 0.15)
-            work_meshes.append(edge_mesh)
+        if edge_mesh is not None:
             edge_volume = bpy.data.objects.new("Marked edge volume", edge_mesh)
             work_objects.append(edge_volume)
             collection.objects.link(edge_volume)
@@ -652,11 +680,14 @@ def build_lattice(context, source, settings):
         clip.operation, clip.solver, clip.object = "INTERSECT", "MANIFOLD", boundary
         depsgraph = context.evaluated_depsgraph_get()
         result_mesh = bpy.data.meshes.new_from_object(lattice.evaluated_get(depsgraph), depsgraph=depsgraph)
+        discard_work()
+
+        yield 0.84, "Checking the mesh…"
         cleanup_scale = min(voxel, plan.gyroid.wall / 2.4) if thin_wall else voxel
         _validate_result(result_mesh, cleanup_scale, settings.cleanup_slivers)
 
+        yield 0.96, "Finishing the mesh…"
         # Bake physical scale into mesh coordinates, leaving result transforms at unit scale.
-        scene_scale = 1000.0 * context.scene.unit_settings.scale_length
         result_mesh.transform(Matrix.Scale(1.0 / scene_scale, 4))
         result = bpy.data.objects.new(f"{source.name} · {settings.cell.title()} Lattice", result_mesh)
         result.matrix_world = stock.to_world @ Matrix.Scale(scene_scale, 4)
@@ -669,15 +700,22 @@ def build_lattice(context, source, settings):
         result["lattice_mesh_method"] = method
         result.color = (0.095, 0.52, 0.48, 1.0)
         collection.objects.link(result)
+        finished = True
         return result
-    except Exception:
-        if result is not None:
-            bpy.data.objects.remove(result, do_unlink=True)
-        if result_mesh is not None:
-            bpy.data.meshes.remove(result_mesh)
-        raise
     finally:
-        for obj in reversed(work_objects):
-            bpy.data.objects.remove(obj, do_unlink=True)
-        for mesh in work_meshes:
-            bpy.data.meshes.remove(mesh)
+        discard_work()
+        if not finished:
+            if result is not None:
+                bpy.data.objects.remove(result, do_unlink=True)
+            if result_mesh is not None:
+                bpy.data.meshes.remove(result_mesh)
+
+
+def build_lattice(context, source, settings):
+    """Return a new, baked mesh without altering the source's geometry."""
+    steps = build_lattice_steps(context, source, settings)
+    while True:
+        try:
+            next(steps)
+        except StopIteration as done:
+            return done.value

@@ -8,7 +8,7 @@ from dataclasses import replace
 from pathlib import Path
 import sys
 from time import perf_counter
-from unittest.mock import patch
+
 
 import bmesh
 import bpy
@@ -142,22 +142,33 @@ def first_hits(source, output, origins, direction):
 
 def check_budget_retry(context, source, settings):
     plan = engine.prepare_lattice(context, source, settings).gyroid
-    failure = VolumeBudgetError("Simulated intermediate triangle budget")
-    with patch.object(engine, "mesh_thin_gyroid", side_effect=[failure, (None, None)]) as mesh:
+    attempts = []
+
+    def reject_first(attempt):
+        attempts.append(attempt)
+        if len(attempts) == 1:
+            raise VolumeBudgetError("Simulated intermediate triangle budget")
+        return None, None
+
+    mesh = engine.mesh_thin_gyroid
+    engine.mesh_thin_gyroid = reject_first
+    try:
         _, _, used = engine._gyroid_geometry(plan, ())
         assert used > plan.voxel
-        first, retry = (call.args[0] for call in mesh.call_args_list)
+        first, retry = attempts
         assert retry.voxel == used and retry.wall == first.wall and retry.period == first.period
 
-    explicit = replace(plan, automatic_sampling=False)
-    with patch.object(engine, "mesh_thin_gyroid", side_effect=failure) as mesh:
+        attempts.clear()
+        explicit = replace(plan, automatic_sampling=False)
         try:
             engine._gyroid_geometry(explicit, ())
         except VolumeBudgetError as error:
             assert "Sampling Step" in str(error)
         else:
             raise AssertionError("An explicitly requested step must stay fixed")
-        mesh.assert_called_once_with(explicit)
+        assert attempts == [explicit]
+    finally:
+        engine.mesh_thin_gyroid = mesh
     print("PASS automatic sampling retries the budget without altering period or wall", flush=True)
 
 

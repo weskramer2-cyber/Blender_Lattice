@@ -10,6 +10,7 @@ import numpy as np
 from bpy.app.handlers import persistent
 from gpu_extras.batch import batch_for_shader
 
+from . import jobs
 from .engine import guide_paths, prepare_lattice
 from .feature_edges import marked_edge_vertices
 from .gyroid_preview import preview_gyroid
@@ -49,6 +50,7 @@ _DUE = 0.0
 _CHANGE_SERIAL = 0
 _NOTICE = None
 _HANDLE = None
+_PENDING_SOURCE = None
 _CLIP_EPS = 1e-4
 
 
@@ -207,9 +209,59 @@ def _estimate(plan, settings):
     return (int(surface_samples * low + solid), int(surface_samples * high + solid)), method
 
 
+def _preview_inputs(context, source, settings):
+    active = _source(context.active_object)
+    return (
+        _request_key(context, source, settings),
+        active.as_pointer() if active is not None else None,
+        source.data.as_pointer(),
+        tuple(tuple(row) for row in source.matrix_world),
+        context.mode,
+        context.scene.unit_settings.scale_length,
+    )
+
+
+def _same_inputs(context, source, settings, expected):
+    try:
+        return _preview_inputs(context, source, settings) == expected
+    except ReferenceError:
+        return False
+
+
+def update_preview_steps(context, source, settings, automatic=False):
+    """Snapshot inputs and return the main-thread iterator for preview work."""
+    return _preview_steps(context, source, settings, automatic, _preview_inputs(context, source, settings))
+
+
 def update_preview(context, source, settings, automatic=False):
-    """Compute a transient preview without creating scene objects or baking a mesh."""
+    """Build a preview synchronously for scripts and background Blender."""
+    steps = update_preview_steps(context, source, settings, automatic=automatic)
+    while True:
+        try:
+            next(steps)
+        except StopIteration as done:
+            return done.value
+
+
+def _preview_steps(context, source, settings, automatic, expected):
+    global _PENDING_SOURCE
+
+    request, _, mesh_id, *_ = expected
+    scene_id, source_id = request[:2]
+    previous_source = _PENDING_SOURCE
+    _PENDING_SOURCE = scene_id, source_id, mesh_id
+    try:
+        return (yield from _build_preview_steps(context, source, settings, automatic, expected))
+    finally:
+        _PENDING_SOURCE = previous_source
+
+
+def _build_preview_steps(context, source, settings, automatic, expected):
     global _PREVIEW, _LAST_REQUEST, _DUE, _NOTICE
+
+    yield 0.15, "Planning preview"
+    if not _same_inputs(context, source, settings, expected):
+        return None
 
     hidden = source.hide_get()
     try:
@@ -221,6 +273,18 @@ def update_preview(context, source, settings, automatic=False):
         if hidden:
             source.hide_set(True)
             context.view_layer.update()
+
+    # Revealing a hidden source for evaluation can itself update the depsgraph.
+    expected = _preview_inputs(context, source, settings)
+    if plan.gyroid is not None:
+        stage = "Sampling the gyroid surface"
+    elif settings.preview_mode == "GRID" and settings.cell != "VORONOI":
+        stage = "Building grid guides"
+    else:
+        stage = "Clipping beam centerlines"
+    yield 0.60, stage
+    if not _same_inputs(context, source, settings, expected):
+        return None
 
     stock = plan.stock
     geometries = {}
@@ -257,6 +321,9 @@ def update_preview(context, source, settings, automatic=False):
             faces.extend(p + normal * 0.07 for p in (a, b, c))
         geometries["solid"] = _world_array(faces, stock.to_world)
 
+    yield 0.88, "Estimating mesh size"
+    if not _same_inputs(context, source, settings, expected):
+        return None
     triangles, method = _estimate(plan, settings)
     _PREVIEW = Preview(
         scene_id=context.scene.as_pointer(), source_id=source.as_pointer(), mesh_id=source.data.as_pointer(),
@@ -279,6 +346,7 @@ def update_preview(context, source, settings, automatic=False):
 def clear_preview(context):
     global _PREVIEW, _LAST_REQUEST, _DUE, _NOTICE
     _PREVIEW = None
+    invalidate()
     source = _source(context.active_object)
     if source is not None:
         _LAST_REQUEST = _request_key(context, source, context.scene.lattice_settings)
@@ -388,9 +456,34 @@ def _lattice_view(window):
     return None
 
 
+def _schedule_preview(context, window, area, source, settings):
+    def report_error(error):
+        global _LAST_REQUEST, _NOTICE
+        try:
+            if _source(context.active_object) != source:
+                return
+            _LAST_REQUEST = _request_key(context, source, settings)
+        except ReferenceError:
+            return
+        _NOTICE = str(error)
+        area.tag_redraw()
+
+    expected = _preview_inputs(context, source, settings)
+
+    def finished(result):
+        global _LAST_REQUEST
+        if result is None and not _same_inputs(context, source, settings, expected):
+            _LAST_REQUEST = None
+
+    steps = _preview_steps(context, source, settings, True, expected)
+    jobs.start(window, area, context.scene, "Updating preview", steps, finished, report_error)
+
+
 def _preview_tick():
     """Coalesce settings changes before rebuilding in the Blender main thread."""
     global _LAST_REQUEST, _DUE, _NOTICE
+    if not bpy.app.background and jobs.active():
+        return 0.22
     context = bpy.context
     for window in context.window_manager.windows:
         area = _lattice_view(window)
@@ -412,7 +505,10 @@ def _preview_tick():
                     if settings.workflow_step == "PREPARE":
                         update_preparation(context, source, settings)
                     elif settings.auto_preview:
-                        update_preview(context, source, settings, automatic=True)
+                        if bpy.app.background:
+                            update_preview(context, source, settings, automatic=True)
+                        else:
+                            _schedule_preview(context, window, area, source, settings)
                 except (ValueError, RuntimeError) as exc:
                     _LAST_REQUEST = _request_key(context, source, settings)
                     _NOTICE = str(exc)
@@ -423,16 +519,22 @@ def _preview_tick():
 
 @persistent
 def _source_updated(scene, depsgraph):
-    states = [state for state in (_PREVIEW, _PREPARATION)
-              if state is not None and state.scene_id == scene.as_pointer()]
-    if states:
-        identifiers = {identifier for state in states for identifier in (state.source_id, state.mesh_id)}
-        for update in depsgraph.updates:
-            if (update.is_updated_transform or update.is_updated_geometry) and (
-                update.id.original.as_pointer() in identifiers
-            ):
-                invalidate()
-                break
+    scene_id = scene.as_pointer()
+    identifiers = {
+        identifier for state in (_PREVIEW, _PREPARATION)
+        if state is not None and state.scene_id == scene_id
+        for identifier in (state.source_id, state.mesh_id)
+    }
+    if _PENDING_SOURCE is not None and _PENDING_SOURCE[0] == scene_id:
+        identifiers.update(_PENDING_SOURCE[1:])
+    if not identifiers:
+        return
+    for update in depsgraph.updates:
+        if (update.is_updated_transform or update.is_updated_geometry) and (
+            update.id.original.as_pointer() in identifiers
+        ):
+            invalidate()
+            break
 
 
 @persistent

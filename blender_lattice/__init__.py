@@ -1,6 +1,7 @@
 """Blender sidebar for generating lattice meshes from solid stock."""
 
 from math import pi, prod, radians
+from types import SimpleNamespace
 
 import bmesh
 import bpy
@@ -11,9 +12,9 @@ from bpy.props import (
 )
 
 from .demo import create_breastplate
-from .engine import build_lattice, surface_net_enabled
+from .engine import build_lattice, build_lattice_steps, surface_net_enabled
 from .feature_edges import clear_edge_marks, detect_feature_edges, excluded_edge_indices, set_edge_marks
-from . import preview
+from . import jobs, preview
 from .preparation_ops import (
     LATTICE_OT_clean_selections, LATTICE_OT_prepare_mesh_copy, LATTICE_OT_show_original,
     activate_object as _activate, can_prepare as _can_prepare,
@@ -238,7 +239,47 @@ class LATTICE_OT_breastplate(bpy.types.Operator):
         return {"FINISHED"}
 
 
-class LATTICE_OT_generate(bpy.types.Operator):
+class _LatticeJobOperator:
+    def _start_job(self, context, title, steps):
+        self._job = jobs.start(context.window, context.area, context.scene, title, steps, schedule=False)
+        if self._job is None:
+            self.report({"WARNING"}, "A lattice job is already running.")
+            return {"CANCELLED"}
+        if not context.window_manager.modal_handler_add(self):
+            jobs.cancel(self._job)
+            return {"CANCELLED"}
+        return {"RUNNING_MODAL"}
+
+    def modal(self, context, event):
+        job = self._job
+        if job.status == "RUNNING":
+            if event.type == "ESC" and event.value == "PRESS":
+                jobs.cancel(job)
+            elif event.type == "TIMER":
+                jobs.advance(job)
+
+        if job.status == "RUNNING":
+            return {"RUNNING_MODAL"}
+        if job.status == "ERROR":
+            self.report({"ERROR"}, job.error)
+        return {"FINISHED"} if job.status == "FINISHED" else {"CANCELLED"}
+
+    def cancel(self, context):
+        job = getattr(self, "_job", None)
+        if job is not None:
+            jobs.cancel(job)
+
+
+def _snapshot_settings(settings):
+    values = {}
+    for prop in settings.bl_rna.properties:
+        if prop.identifier != "rna_type":
+            value = getattr(settings, prop.identifier)
+            values[prop.identifier] = tuple(value) if getattr(prop, "is_array", False) else value
+    return SimpleNamespace(**values)
+
+
+class LATTICE_OT_generate(_LatticeJobOperator, bpy.types.Operator):
     bl_idname = "lattice.generate"
     bl_label = "Generate Lattice"
     bl_description = "Bake a watertight lattice mesh and hide the stock in the viewport"
@@ -247,40 +288,45 @@ class LATTICE_OT_generate(bpy.types.Operator):
     @classmethod
     def poll(cls, context):
         source = _source_object(context.active_object)
-        return (context.mode == "OBJECT" and source is not None
+        return (jobs.active() is None and context.mode == "OBJECT" and source is not None
                 and context.view_layer.objects.get(source.name) is not None)
+
+    def invoke(self, context, event):
+        if bpy.app.background or context.window is None or context.area is None:
+            return self.execute(context)
+        active = context.active_object
+        source = _source_object(active)
+        settings = _snapshot_settings(context.scene.lattice_settings)
+        return self._start_job(context, "Generating lattice", self._generate_steps(context, active, source, settings))
+
+    def _generate_steps(self, context, active, source, settings):
+        result = yield from build_lattice_steps(context, source, settings)
+        self._finish_bake(context, active, source, settings, result)
 
     def execute(self, context):
         active = context.active_object
         source = _source_object(active)
-        wm = context.window_manager
-        was_hidden = source.hide_get()
-        wm.progress_begin(0, 1)
+        settings = context.scene.lattice_settings
         try:
-            if was_hidden:
-                source.hide_set(False)
-                context.view_layer.update()
-            result = build_lattice(context, source, context.scene.lattice_settings)
+            result = build_lattice(context, source, settings)
         except (ValueError, RuntimeError) as exc:
             self.report({"ERROR"}, str(exc))
             return {"CANCELLED"}
-        finally:
-            if was_hidden:
-                source.hide_set(True)
-            wm.progress_end()
+        self._finish_bake(context, active, source, settings, result)
+        return {"FINISHED"}
 
+    def _finish_bake(self, context, active, source, settings, result):
         _activate(context, result)
         source.hide_set(True)
         if active != source:
             active.hide_set(True)
         preview.clear_preview(context)
-        requested = context.scene.lattice_settings.voxel_size_mm
+        requested = settings.voxel_size_mm
         applied = result["lattice_voxel_mm"]
         if result["lattice_cell"] == "GYROID":
             self.report({"INFO"}, f"Gyroid generated at {applied:.3g} mm sampling.")
         elif requested > applied + 1e-6:
             self.report({"INFO"}, f"Used {applied:.3g} mm voxels to resolve the thinnest beam.")
-        return {"FINISHED"}
 
 
 class LATTICE_OT_show_source(bpy.types.Operator):
@@ -434,7 +480,7 @@ class LATTICE_OT_clear_preparation(bpy.types.Operator):
         return {"FINISHED"}
 
 
-class LATTICE_OT_preview(bpy.types.Operator):
+class LATTICE_OT_preview(_LatticeJobOperator, bpy.types.Operator):
     bl_idname = "lattice.preview"
     bl_label = "Update Preview"
     bl_description = "Show the selected grid or beam preview and estimate the mesh size"
@@ -442,6 +488,13 @@ class LATTICE_OT_preview(bpy.types.Operator):
     @classmethod
     def poll(cls, context):
         return LATTICE_OT_generate.poll(context)
+
+    def invoke(self, context, event):
+        if bpy.app.background or context.window is None or context.area is None:
+            return self.execute(context)
+        source = _source_object(context.active_object)
+        steps = preview.update_preview_steps(context, source, context.scene.lattice_settings)
+        return self._start_job(context, "Updating preview", steps)
 
     def execute(self, context):
         try:
@@ -537,7 +590,13 @@ class LATTICE_PT_main(bpy.types.Panel):
     bl_category = "Lattice"
 
     def draw(self, context):
-        layout = self.layout
+        job = jobs.active()
+        if job is not None:
+            progress = self.layout.box()
+            progress.label(text=job.title, icon="TIME")
+            progress.progress(factor=job.fraction, type="BAR", text=job.phase)
+        layout = self.layout.column() if job is not None else self.layout
+        layout.enabled = job is None
         settings = context.scene.lattice_settings
         _properties(layout)
         if context.mode != "OBJECT":
@@ -578,6 +637,7 @@ class LATTICE_PT_main(bpy.types.Panel):
             layout.row(align=True).prop(settings, "preview_mode", expand=True)
         layout.prop(settings, "auto_preview")
         row = layout.row(align=True)
+        row.operator_context = "INVOKE_DEFAULT"
         row.operator("lattice.preview", text="Update Preview", icon="HIDE_OFF")
         state, stale = preview.preview_state(context, source)
         if state is not None:
@@ -612,7 +672,9 @@ class LATTICE_PT_main(bpy.types.Panel):
             if state.edge_count and len(state.geometries.get("edges", ())):
                 layout.label(text=f"Purple · {state.edge_count:,} edge beams")
 
-        layout.operator("lattice.generate", icon="MOD_BUILD")
+        row = layout.row()
+        row.operator_context = "INVOKE_DEFAULT"
+        row.operator("lattice.generate", icon="MOD_BUILD")
 
 
 class LATTICE_PT_grid(bpy.types.Panel):
@@ -630,6 +692,7 @@ class LATTICE_PT_grid(bpy.types.Panel):
     def draw(self, context):
         settings = context.scene.lattice_settings
         layout = self.layout
+        layout.enabled = jobs.active() is None
         _properties(layout)
         labels = ("X", "Y", "Z")
         for i, label in enumerate(labels):
@@ -657,6 +720,7 @@ class LATTICE_PT_beams(bpy.types.Panel):
         settings = context.scene.lattice_settings
         source = _source_object(context.active_object)
         layout = self.layout
+        layout.enabled = jobs.active() is None
         _properties(layout)
         layout.prop(settings, "thickness_mode")
         layout.prop(settings, "diameter_mm",
@@ -692,6 +756,7 @@ class LATTICE_PT_mesh(bpy.types.Panel):
         settings = context.scene.lattice_settings
         source = _source_object(context.active_object)
         layout = self.layout
+        layout.enabled = jobs.active() is None
         _properties(layout)
         if settings.cell != "GYROID":
             layout.prop(settings, "mesh_method")
@@ -736,10 +801,12 @@ def register():
     bpy.types.Scene.lattice_settings = PointerProperty(type=LatticeSettings)
     bpy.app.timers.register(_migrate_preview_modes, first_interval=0.1)
     bpy.app.handlers.load_post.append(_migrate_preview_modes)
+    jobs.register()
     preview.register()
 
 
 def unregister():
+    jobs.unregister()
     preview.unregister()
     bpy.app.handlers.load_post.remove(_migrate_preview_modes)
     if bpy.app.timers.is_registered(_migrate_preview_modes):

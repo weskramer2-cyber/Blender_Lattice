@@ -36,7 +36,7 @@ Set the net thickness with **Net Diameter**. The **Beams** preview uses gold for
 
 ## 3. Preview and generate
 
-**Grid** shows the mapped cell guide. **Beams** shows clipped centerlines and the marked edge beams. The overlay includes a triangle estimate, fitted cell counts, and effective voxel size. With **Auto Preview** enabled, changes refresh after a short pause. Predicted heavy previews wait for **Update Preview** and show a notice in the panel.
+**Grid** shows the mapped cell guide. **Beams** shows clipped centerlines and the marked edge beams. The overlay includes a triangle estimate, fitted cell counts, and effective voxel size. With **Auto Preview** enabled, changes refresh after a short pause. The Lattice panel shows a progress bar and the current stage during preview updates and mesh generation. The bar advances between stages, including operations that can take several seconds. Predicted heavy previews wait for **Update Preview** and show a notice in the panel.
 
 **Mesh Output** exposes the mesher, voxel size, sparse adaptivity, fragment cleanup, and smooth shading. Automatic voxel size is one-third of the smallest active diameter. A manual value above half that diameter also uses automatic resolution. Beam dimensions are nominal, and the triangle estimate varies with trim, junction overlap, and adaptivity. Generate to make the final mesh. Printability and cushioning require physical testing.
 
