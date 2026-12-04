@@ -41,25 +41,34 @@ def test_tilted_pad():
 
     settings.mapping = "NORMAL_FLOW"
     expected_normal = Matrix.Rotation(0.4, 3, "X") @ Vector((0, 1, 0))
-    axis = Vector((0, 1, 0))
+    old_start, old_end = (mapped(legacy.grid, fraction) for fraction in (0.0, 1.0))
     for profile in ("FRONT", "BACK", "BOTH"):
         settings.normal_alignment = profile
         grid = _make_grid(stock, settings)
         start, end = mapped(grid, 0.0), mapped(grid, 1.0)
         front = (mapped(grid, 0.001) - start).normalized()
         back = (end - mapped(grid, 0.999)).normalized()
-        assert (start - mapped(legacy.grid, 0.0)).length < 1e-5
-        assert (end - mapped(legacy.grid, 1.0)).length < 1e-5
-        assert front.dot(expected_normal if profile in {"FRONT", "BOTH"} else axis) > 0.9999
-        assert back.dot(expected_normal if profile in {"BACK", "BOTH"} else axis) > 0.9999
-        assert max(abs(mapped(grid, i / 4).z - start.z) for i in range(1, 4)) > 0.5
+        if profile in {"FRONT", "BOTH"}:
+            assert (start - old_start).length < 1e-5
+            assert end.z - old_end.z > 12.0
+            assert front.dot(expected_normal) > 0.999
+        if profile in {"BACK", "BOTH"}:
+            assert back.dot(expected_normal) > 0.999
+        if profile == "BACK":
+            assert (end - old_end).length < 1e-5
+            assert old_start.z - start.z > 12.0
+        for point in (start, end):
+            _, _, _, distance = stock.tree.find_nearest(point)
+            assert distance < 0.02
 
     settings.normal_alignment = "BOTH"
+    raw_grid = _make_grid(stock, settings)
+    raw_start, raw_end = mapped(raw_grid, 0.0), mapped(raw_grid, 1.0)
     settings.surface_net = True
     plan = prepare_lattice(bpy.context, source, settings)
     assert plan.net_segments
-    assert abs((mapped(plan.grid, 0.0) - start).y - 0.54) < 0.005
-    assert abs((end - mapped(plan.grid, 1.0)).y - 0.54) < 0.005
+    assert abs((mapped(plan.grid, 0.0) - raw_start).y - 0.54) < 0.005
+    assert abs((raw_end - mapped(plan.grid, 1.0)).y - 0.54) < 0.005
 
     settings.preview_mode = "BEAMS"
     assert bpy.ops.lattice.preview() == {"FINISHED"}

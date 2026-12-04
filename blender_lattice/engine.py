@@ -117,7 +117,6 @@ class Grid:
         self.contour = settings.mapping in {"CONTOUR", "NORMAL_FLOW"}
         self.flow = NormalFlow(stock, self.direction) if settings.mapping == "NORMAL_FLOW" else None
         self.normal_alignment = settings.normal_alignment
-        self.normal_limit = 0.5 * min(pitches[axis] for axis in self.planar)
         self.rays = {}
         self.inset = settings.net_diameter_mm * 0.18 if surface_net_enabled(settings) else 0.0
         self.rotation = rotation
@@ -190,7 +189,7 @@ class Grid:
         if abs(first_exit[depth] - back[depth]) > 10.0 * _RAY_EPSILON_MM:
             raise ValueError("A contour ray crosses multiple solid spans. Use Cartesian mapping or another depth axis.")
         if self.flow:
-            return self.flow.column(front_hit, back_hit, self.normal_alignment, lateral_limit_mm=self.normal_limit)
+            return self.flow.column(front_hit, back_hit, self.normal_alignment)
         return front[depth], back[depth]
 
     def map(self, point):
@@ -249,7 +248,7 @@ def _make_grid(stock, settings):
 
 def mapped_paths(grid, paths, settings):
     """Yield the same mapped chords for guides, beams, and generation."""
-    for start, end, is_net in paths:
+    for start, end, kind in paths:
         delta = tuple(b - a for a, b in zip(start, end))
         steps = 1
         if grid.contour:
@@ -257,7 +256,7 @@ def mapped_paths(grid, paths, settings):
             steps = max(1, ceil(planar_span / (min(grid.pitch[axis] for axis in grid.planar) / 6.0)))
             if grid.flow:
                 steps = max(steps, ceil(abs(delta[grid.axis]) * 8.0))
-        if settings.thickness_mode == "WEIGHT" and not is_net:
+        if settings.thickness_mode == "WEIGHT" and kind != "net":
             steps = max(4, steps)
 
         last_point, last_mapped = start, grid.map(start)
@@ -271,7 +270,7 @@ def mapped_paths(grid, paths, settings):
                 else:
                     b = grid.trim_end(last_point, point, a)
             if a is not None and b is not None and (a - b).length > 1e-5:
-                yield a, b, is_net
+                yield a, b, kind
             last_point, last_mapped = point, mapped
 
 
@@ -281,7 +280,10 @@ def _graph_paths(points, edges):
 
 def guide_paths(grid, settings):
     points, edges = iter_lattice("CUBIC", grid.counts)
-    paths = ((start, end, False) for start, end in _graph_paths(points, edges))
+    paths = (
+        (start, end, "depth" if grid.flow and start[grid.axis] != end[grid.axis] else "grid")
+        for start, end in _graph_paths(points, edges)
+    )
     return mapped_paths(grid, paths, settings)
 
 
@@ -290,11 +292,11 @@ def _beam_paths(stock, grid, settings):
         points, edges = iter_voronoi(grid.counts, settings.voronoi_seed, spacing=grid.pitch)
     else:
         points, edges = iter_lattice(settings.cell, grid.counts)
-    paths = dict.fromkeys(_graph_paths(points, edges), False)
+    paths = dict.fromkeys(_graph_paths(points, edges), "beams")
     if surface_net_enabled(settings):
         points, edges = iter_surface_net(settings.cell, grid.counts, grid.axis)
         for pair in _graph_paths(points, edges):
-            paths[pair] = True
+            paths[pair] = "net"
 
     radius_start = 0.5 * settings.diameter_mm
     radius_end = 0.5 * settings.end_diameter_mm
@@ -318,7 +320,8 @@ def _beam_paths(stock, grid, settings):
 
     beams = []
     net_segments = []
-    for a, b, is_net in mapped_paths(grid, ((a, b, net) for (a, b), net in paths.items()), settings):
+    for a, b, kind in mapped_paths(grid, ((a, b, kind) for (a, b), kind in paths.items()), settings):
+        is_net = kind == "net"
         if is_net:
             net_segments.append(len(beams))
         beams.append((a, b, radius_at(a, is_net), radius_at(b, is_net)))

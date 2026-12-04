@@ -42,7 +42,7 @@ class LatticeSettings(bpy.types.PropertyGroup):
         name="Grid",
         items=(("CONTOUR", "Follow Contours", "Fit the depth layers between opposing faces along one fixed axis"),
                ("CARTESIAN", "Cartesian", "Fit a straight grid to the solid and trim it to the boundary"),
-               ("NORMAL_FLOW", "Surface Normals", "Curve depth lines toward the front or back surface normal")),
+               ("NORMAL_FLOW", "Surface Normals", "Pair opposite surfaces along a normal-aligned through-thickness path")),
         default="CONTOUR",
     )
     depth_axis: EnumProperty(
@@ -570,6 +570,8 @@ class LATTICE_PT_main(bpy.types.Panel):
             layout.label(text=f"{state.voxel:.3g} mm generation voxel · {method}")
             if not context.space_data.overlay.show_overlays:
                 layout.label(text="Turn on overlays to see the preview.", icon="INFO")
+            if "depth" in state.geometries:
+                layout.label(text="Cyan · through-thickness grid lines")
             if state.edge_count and settings.preview_mode == "BEAMS":
                 layout.label(text=f"Purple · {state.edge_count:,} edge beams")
 

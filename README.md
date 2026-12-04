@@ -22,7 +22,7 @@ Select the **Lattice** step. Choose a grid, cell type, and cell size. **Grid Pla
 
 **Follow Contours** starts with a grid in the plane perpendicular to **Pad Depth Axis**. For each sampled grid position, a straight ray along that axis finds the opposing surfaces. The through-thickness grid points sit at fractions of the distance between those two hits. The outer layers take the shapes of the front and back, while depth lines share the selected axis. On the breastplate the default axis is local Y, so the footprint is XZ and the straight segments are easiest to see from the side.
 
-**Surface Normals** starts from the same two surface anchors. It follows a smooth curve through the thickness whose tangent aligns with the chosen front, back, or both surface normals. At a steep rim or in tight geometry, the bend is shortened or can transition to axial mapping to keep the curve inside the stock. The axis still supplies the initial footprint and the front/back ordering.
+**Surface Normals** follows the selected surface normals through the pad and shifts the opposite endpoint along the far face. On the breastplate this creates depth lines that fan inward in the XY view. Choose the front, back, or both faces to guide the direction. The normal deflection tapers near tight rims to keep the grid ordered inside the stock. Cyan lines highlight the depth direction in the Grid preview.
 
 **Cartesian** uses a straight grid and clips the volume to the stock. Use it for solids with multiple separated spans through a depth axis.
 
@@ -47,6 +47,7 @@ blender -b --factory-startup --python-exit-code 1 --python "$PWD/tests/test_soli
 blender -b --factory-startup --python-exit-code 1 --python "$PWD/tests/test_feature_edges.py"
 blender -b --factory-startup --python-exit-code 1 --python "$PWD/tests/test_feature_edge_integration.py"
 blender -b --factory-startup --python-exit-code 1 --python "$PWD/tests/test_normal_flow.py"
+blender -b --factory-startup --python-exit-code 1 --python "$PWD/tests/test_normal_fan.py"
 blender -b --factory-startup --python-exit-code 1 --python "$PWD/tests/test_voronoi_integration.py"
 blender -b --factory-startup --python-exit-code 1 --python "$PWD/tests/test_preparation_workflow.py"
 blender -b --factory-startup --python-exit-code 1 --python "$PWD/tests/test_mesh_preparation.py"

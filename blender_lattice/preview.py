@@ -26,6 +26,7 @@ _SETTINGS = (
 )
 _TINTS = {
     "grid": (0.32, 0.71, 1.0, 0.62),
+    "depth": (0.12, 0.97, 1.0, 0.95),
     "beams": (0.11, 0.94, 0.80, 0.79),
     "net": (0.93, 0.84, 0.37, 0.88),
     "solid": (1.0, 0.47, 0.16, 0.55),
@@ -205,10 +206,12 @@ def update_preview(context, source, settings, automatic=False):
     mode = settings.preview_mode
     geometries = {}
     if mode == "GRID":
-        geometries["grid"] = _world_array(
-            [p for a, b, _ in guide_paths(plan.grid, settings) for p in (a, b)],
-            stock.to_world,
-        )
+        guides = {"grid": []}
+        if plan.grid.flow:
+            guides["depth"] = []
+        for a, b, kind in guide_paths(plan.grid, settings):
+            guides[kind].extend((a, b))
+        geometries = {kind: _world_array(points, stock.to_world) for kind, points in guides.items()}
     else:
         net_ids = set(plan.net_segments)
         lines = {"beams": [], "net": [], "edges": []}
@@ -322,7 +325,7 @@ def _draw():
     depth = gpu.state.depth_test_get()
     try:
         gpu.state.blend_set("ALPHA")
-        for kind in ("solid", "grid", "beams", "net", "edges"):
+        for kind in ("solid", "grid", "depth", "beams", "net", "edges"):
             coords = state.geometries.get(kind)
             if coords is None or not len(coords):
                 continue
@@ -337,7 +340,7 @@ def _draw():
             shader.bind()
             if mode == "LINES":
                 shader.uniform_float("viewportSize", gpu.state.viewport_get()[2:])
-                shader.uniform_float("lineWidth", 2.0 if kind == "edges" else 1.25)
+                shader.uniform_float("lineWidth", 2.0 if kind == "edges" else 1.6 if kind == "depth" else 1.25)
             shader.uniform_float("color", _TINTS[kind])
             batch.draw(shader)
     finally:
