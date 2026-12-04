@@ -1,5 +1,6 @@
 """Map unit cells, build the beam volume, and trim it to the source stock."""
 
+from dataclasses import dataclass
 from itertools import product
 from math import ceil, prod
 from statistics import median
@@ -10,12 +11,14 @@ import numpy as np
 from mathutils import Matrix, Vector
 from mathutils.bvhtree import BVHTree
 
+from .cylindrical import CylindricalGrid
 from .graph import iter_lattice, iter_surface_net
 from .native_volume import beam_volume, supports_sparse_volume
+from .solid_faces import preserved_face_indices
 from .volume import VolumeBudgetError, mesh_from_beams
+from .voronoi import iter_voronoi
 
 
-PRESERVE_ATTRIBUTE = "lattice_preserve"
 _AXIS = {"X": 0, "Y": 1, "Z": 2}
 _MAX_CELLS = 12_000
 _RAY_EPSILON_MM = 0.0001
@@ -59,13 +62,20 @@ class Stock:
         self.faces = [tuple(poly.vertices) for poly in mesh.polygons]
         if signed_volume < 0:
             self.faces = [face[::-1] for face in self.faces]
-        marked = mesh.attributes.get(PRESERVE_ATTRIBUTE)
-        self.preserved = []
-        if marked and marked.domain == "FACE" and marked.data_type == "BOOLEAN":
-            self.preserved = [face for face, flag in zip(self.faces, marked.data) if flag.value]
+        self.preserved_ids = preserved_face_indices(
+            mesh, source, settings.solid_weight_group, settings.solid_weight_threshold,
+        )
+        self.preserved = [self.faces[i] for i in sorted(self.preserved_ids)]
 
         mesh.calc_loop_triangles()
         self.triangles = [tuple(triangle.vertices) for triangle in mesh.loop_triangles]
+        self.preserved_triangles = [
+            tuple(triangle.vertices) for triangle in mesh.loop_triangles
+            if triangle.polygon_index in self.preserved_ids
+        ]
+        if signed_volume < 0:
+            self.triangles = [face[::-1] for face in self.triangles]
+            self.preserved_triangles = [face[::-1] for face in self.preserved_triangles]
         self.tree = BVHTree.FromPolygons(self.vertices, self.triangles, all_triangles=True)
         self.weights = None
         if settings.thickness_mode == "WEIGHT":
@@ -97,31 +107,53 @@ class Stock:
 class Grid:
     """Map cell-space positions to a box or between two opposed stock surfaces."""
 
-    def __init__(self, stock, settings):
+    def __init__(self, stock, settings, pitches, offset, rotation):
         self.stock = stock
         self.axis = _AXIS[settings.depth_axis]
         self.planar = tuple(axis for axis in range(3) if axis != self.axis)
-        self.direction = Vector((0.0, 0.0, 0.0))
-        self.direction[self.axis] = 1.0
+        self.direction = Vector(tuple(float(axis == self.axis) for axis in range(3)))
         self.contour = settings.mapping == "CONTOUR"
-        self.spans = stock.size.copy()
         self.rays = {}
-        self.inset = settings.net_diameter_mm * 0.18 if settings.surface_net else 0.0
+        self.inset = settings.net_diameter_mm * 0.18 if surface_net_enabled(settings) else 0.0
+        self.rotation = rotation
+        inverse = rotation.transposed()
+        if settings.grid_spin:
+            self.center = (stock.low + stock.high) * 0.5
+            points = [inverse @ (p - self.center) for p in stock.vertices]
+            low = Vector(tuple(min(p[d] for p in points) for d in range(3)))
+            high = Vector(tuple(max(p[d] for p in points) for d in range(3)))
+        else:
+            self.center = Vector((0.0, 0.0, 0.0))
+            low, high = stock.low, stock.high
+
+        self.start = low.copy()
+        self.spans = high - low
         if self.contour:
-            u, v = self.planar
             depths = []
             for i, j in product(range(1, 8), repeat=2):
-                interval = self.column(stock.low[u] + stock.size[u] * i / 8,
-                                       stock.low[v] + stock.size[v] * j / 8)
+                location = low.copy()
+                u, v = self.planar
+                location[u] += self.spans[u] * i / 8
+                location[v] += self.spans[v] * j / 8
+                world = self.center + rotation @ location
+                interval = self.column(world[u], world[v])
                 if interval:
                     depths.append(interval[1] - interval[0])
             if not depths:
-                raise ValueError("No pad thickness was found on this depth axis. Try Cartesian mapping.")
+                raise ValueError("No pad thickness was found on this depth axis. Try Cartesian or another axis.")
             self.spans[self.axis] = median(depths)
 
-        self.counts = tuple(max(1, ceil(span / settings.cell_size_mm)) for span in self.spans)
-        if prod(self.counts) > _MAX_CELLS:
-            raise ValueError("The grid exceeds 12,000 cells. Increase Cell Size.")
+        counts = [max(1, ceil(span / pitch)) for span, pitch in zip(self.spans, pitches)]
+        self.pitch = tuple(span / count for span, count in zip(self.spans, counts))
+        offset = inverse @ offset
+        for axis in self.planar if self.contour else range(3):
+            phase = offset[axis] % self.pitch[axis]
+            # An extra cell guarantees coverage while moving the grid phase.
+            if min(phase, self.pitch[axis] - phase) > 1e-6:
+                self.start[axis] += phase - self.pitch[axis]
+                counts[axis] += 1
+        self.counts = tuple(counts)
+        self.labels = ("X", "Y", "Z")
 
     def column(self, u, v):
         key = (round(u, 7), round(v, 7))
@@ -153,16 +185,16 @@ class Grid:
         return front[depth], back[depth]
 
     def map(self, point):
-        fractions = tuple(value / count for value, count in zip(point, self.counts))
-        mapped = Vector(tuple(start + span * fraction for start, span, fraction
-                              in zip(self.stock.low, self.stock.size, fractions)))
+        position = Vector(tuple(start + pitch * value for start, pitch, value
+                                in zip(self.start, self.pitch, point)))
+        mapped = self.center + self.rotation @ position
         if self.contour:
             interval = self.column(*(mapped[axis] for axis in self.planar))
             if interval is None:
                 return None
             front, back = interval
             inset = min(self.inset, 0.22 * (back - front))
-            mapped[self.axis] = front + inset + fractions[self.axis] * (back - front - 2.0 * inset)
+            mapped[self.axis] = front + inset + (point[self.axis] / self.counts[self.axis]) * (back - front - 2.0 * inset)
         return mapped
 
     def trim_end(self, inside, outside, mapped_inside):
@@ -176,13 +208,93 @@ class Grid:
         return mapped_inside
 
 
-def _beam_paths(stock, grid, settings):
-    points, edges = iter_lattice(settings.cell, grid.counts)
-    paths = {tuple(sorted((points[a], points[b]))): False for a, b in edges}
-    if grid.contour and settings.surface_net:
+def surface_net_enabled(settings):
+    return settings.mapping == "CONTOUR" and settings.cell != "VORONOI" and settings.surface_net
+
+
+def effective_voxel(settings):
+    diameters = [settings.diameter_mm]
+    if settings.thickness_mode != "UNIFORM":
+        diameters.append(settings.end_diameter_mm)
+    if surface_net_enabled(settings):
+        diameters.append(settings.net_diameter_mm)
+    smallest = min(diameters)
+    requested = settings.voxel_size_mm
+    return requested if 0.0 < requested <= smallest / 2.0 else smallest / 3.0
+
+
+def _make_grid(stock, settings):
+    pitches = tuple(value or settings.cell_size_mm for value in settings.grid_pitch_mm)
+    offset = Vector(settings.grid_offset_mm)
+    axis = settings.cylinder_axis if settings.mapping == "CYLINDRICAL" else settings.depth_axis
+    rotation = Matrix.Rotation(settings.grid_spin, 3, axis)
+    if settings.mapping == "CYLINDRICAL":
+        if settings.cell == "VORONOI":
+            raise ValueError("Voronoi works with Cartesian or Follow Contours. Choose a periodic unit cell for Cylindrical.")
+        grid = CylindricalGrid(stock, settings, pitches=pitches, offset=offset, rotation=rotation)
+    else:
+        grid = Grid(stock, settings, pitches, offset, rotation)
+    if prod(grid.counts) > _MAX_CELLS:
+        raise ValueError("The grid exceeds 12,000 cells. Increase Cell Size or an axis pitch.")
+    return grid
+
+
+def mapped_paths(grid, paths, settings, voxel):
+    """Yield the same mapped chords for guides, beams, and generation."""
+    seen = set()
+    cylindrical = settings.mapping == "CYLINDRICAL"
+    for start, end, is_net in paths:
+        if cylindrical:
+            key = grid.path_key(start, end)
+            if key in seen or key[0] == key[1]:
+                continue
+            seen.add(key)
+
+        delta = tuple(b - a for a, b in zip(start, end))
+        steps = 1
+        if grid.contour:
+            planar_span = max(abs(delta[axis]) * grid.pitch[axis] for axis in grid.planar)
+            steps = max(1, ceil(planar_span / (min(grid.pitch[axis] for axis in grid.planar) / 6.0)))
+        elif cylindrical:
+            steps = grid.subdivisions(start, end, max(1e-4, voxel * 0.25))
+        if settings.thickness_mode == "WEIGHT" and not is_net:
+            steps = max(4, steps)
+
+        last_point, last_mapped = start, grid.map(start)
+        for i in range(1, steps + 1):
+            point = tuple(a + d * i / steps for a, d in zip(start, delta))
+            mapped = grid.map(point)
+            a, b = last_mapped, mapped
+            if grid.contour and (a is None) != (b is None):
+                if a is None:
+                    a = grid.trim_end(point, last_point, b)
+                else:
+                    b = grid.trim_end(last_point, point, a)
+            if a is not None and b is not None and (a - b).length > 1e-5:
+                yield a, b, is_net
+            last_point, last_mapped = point, mapped
+
+
+def _graph_paths(points, edges):
+    return (tuple(sorted((points[a], points[b]))) for a, b in edges)
+
+
+def guide_paths(grid, settings, voxel):
+    points, edges = iter_lattice("CUBIC", grid.counts)
+    paths = ((start, end, False) for start, end in _graph_paths(points, edges))
+    return mapped_paths(grid, paths, settings, voxel)
+
+
+def _beam_paths(stock, grid, settings, voxel):
+    if settings.cell == "VORONOI":
+        points, edges = iter_voronoi(grid.counts, settings.voronoi_seed, spacing=grid.pitch)
+    else:
+        points, edges = iter_lattice(settings.cell, grid.counts)
+    paths = dict.fromkeys(_graph_paths(points, edges), False)
+    if surface_net_enabled(settings):
         points, edges = iter_surface_net(settings.cell, grid.counts, grid.axis)
-        for a, b in edges:
-            paths[tuple(sorted((points[a], points[b])))] = True
+        for pair in _graph_paths(points, edges):
+            paths[pair] = True
 
     radius_start = 0.5 * settings.diameter_mm
     radius_end = 0.5 * settings.end_diameter_mm
@@ -200,33 +312,36 @@ def _beam_paths(stock, grid, settings):
                 factor = stock.weight_at(point)
             else:
                 factor = (point[gradient_axis] - stock.low[gradient_axis]) / stock.size[gradient_axis]
+                factor = min(1.0, max(0.0, factor))
             radii[key] = radius_start + (radius_end - radius_start) * factor
         return radii[key]
 
     beams = []
-    for (start, end), is_net in paths.items():
-        delta = tuple(b - a for a, b in zip(start, end))
-        # Chord subdivision lets beams follow curvature and resolve silhouette crossings.
-        steps = 1
-        if grid.contour:
-            distance = max(abs(delta[axis]) * grid.spans[axis] / grid.counts[axis] for axis in grid.planar)
-            steps = max(1, ceil(distance / (settings.cell_size_mm / 6.0)))
-        if settings.thickness_mode == "WEIGHT" and not is_net:
-            steps = max(4, steps)
-        last_point, last_mapped = start, grid.map(start)
-        for i in range(1, steps + 1):
-            point = tuple(a + d * i / steps for a, d in zip(start, delta))
-            mapped = grid.map(point)
-            a, b = last_mapped, mapped
-            if grid.contour and (a is None) != (b is None):
-                if a is None:
-                    a = grid.trim_end(point, last_point, b)
-                else:
-                    b = grid.trim_end(last_point, point, a)
-            if a is not None and b is not None and (a - b).length > 1e-5:
-                beams.append((a, b, radius_at(a, is_net), radius_at(b, is_net)))
-            last_point, last_mapped = point, mapped
-    return beams
+    net_segments = []
+    for a, b, is_net in mapped_paths(grid, ((a, b, net) for (a, b), net in paths.items()), settings, voxel):
+        if is_net:
+            net_segments.append(len(beams))
+        beams.append((a, b, radius_at(a, is_net), radius_at(b, is_net)))
+    return beams, net_segments
+
+
+@dataclass
+class LatticePlan:
+    stock: Stock
+    grid: object
+    beams: list
+    net_segments: list
+    voxel: float
+
+
+def prepare_lattice(context, source, settings):
+    stock = Stock(context, source, settings)
+    grid = _make_grid(stock, settings)
+    voxel = effective_voxel(settings)
+    beams, net_segments = _beam_paths(stock, grid, settings, voxel)
+    if not beams:
+        raise ValueError("No beams fit this solid. Try a smaller cell size or another depth axis.")
+    return LatticePlan(stock, grid, beams, net_segments, voxel)
 
 
 def _new_mesh(name, vertices, faces):
@@ -257,15 +372,19 @@ def _beam_mesh(vertices, faces):
         raise
 
 
-def _mesh_beam_volume(context, beams, voxel):
-    try:
-        vertices, faces = mesh_from_beams(beams, voxel)
-    except VolumeBudgetError:
-        if not supports_sparse_volume():
-            raise
-    else:
-        return _beam_mesh(vertices, faces)
-    return beam_volume(context, beams, voxel)
+def _mesh_beam_volume(context, beams, voxel, settings):
+    sparse = supports_sparse_volume()
+    if settings.mesh_method != "SPARSE":
+        try:
+            vertices, faces = mesh_from_beams(beams, voxel)
+        except VolumeBudgetError:
+            if settings.mesh_method != "AUTO" or not sparse:
+                raise
+        else:
+            return _beam_mesh(vertices, faces), "DENSE"
+    if not sparse:
+        raise ValueError("Sparse OpenVDB meshing is unavailable in this Blender build. Choose Auto or Dense.")
+    return beam_volume(context, beams, voxel, settings.mesh_adaptivity), "SPARSE"
 
 
 def _component_volume(vertices):
@@ -311,13 +430,13 @@ def _remove_voxel_slivers(check, voxel):
     return False
 
 
-def _validate_result(mesh, voxel):
+def _validate_result(mesh, voxel, remove_slivers):
     if not mesh.polygons:
         raise ValueError("The lattice is empty after trimming. Try a smaller cell size or another mapping.")
     check = bmesh.new()
     try:
         check.from_mesh(mesh)
-        cleaned = _remove_voxel_slivers(check, voxel)
+        cleaned = remove_slivers and _remove_voxel_slivers(check, voxel)
         if any(not edge.is_manifold or not edge.is_contiguous for edge in check.edges):
             raise ValueError("The solid trim produced an open or non-manifold result. Try a finer voxel size.")
         if any(not vertex.is_manifold for vertex in check.verts):
@@ -332,21 +451,9 @@ def _validate_result(mesh, voxel):
 def build_lattice(context, source, settings):
     """Return a new, baked mesh without altering the source's geometry."""
 
-    stock = Stock(context, source, settings)
-    grid = Grid(stock, settings)
-    diameters = [settings.diameter_mm]
-    if settings.thickness_mode != "UNIFORM":
-        diameters.append(settings.end_diameter_mm)
-    if grid.contour and settings.surface_net:
-        diameters.append(settings.net_diameter_mm)
-    min_diameter = min(diameters)
-    voxel = settings.voxel_size_mm
-    if not voxel or voxel > min_diameter / 2.0:
-        voxel = min_diameter / 3.0
-
-    beams = _beam_paths(stock, grid, settings)
-    if not beams:
-        raise ValueError("No beams fit this solid. Try a smaller cell size or another depth axis.")
+    plan = prepare_lattice(context, source, settings)
+    stock = plan.stock
+    voxel = plan.voxel
 
     collection = context.collection
     work_objects = []
@@ -363,7 +470,7 @@ def build_lattice(context, source, settings):
         return obj
 
     try:
-        volume_mesh = _mesh_beam_volume(context, beams, voxel)
+        volume_mesh, method = _mesh_beam_volume(context, plan.beams, voxel, settings)
         work_meshes.append(volume_mesh)
         lattice = bpy.data.objects.new(volume_mesh.name, volume_mesh)
         work_objects.append(lattice)
@@ -387,18 +494,20 @@ def build_lattice(context, source, settings):
         clip.operation, clip.solver, clip.object = "INTERSECT", "MANIFOLD", boundary
         depsgraph = context.evaluated_depsgraph_get()
         result_mesh = bpy.data.meshes.new_from_object(lattice.evaluated_get(depsgraph), depsgraph=depsgraph)
-        _validate_result(result_mesh, voxel)
+        _validate_result(result_mesh, voxel, settings.cleanup_slivers)
 
         # Bake physical scale into mesh coordinates, leaving result transforms at unit scale.
         scene_scale = 1000.0 * context.scene.unit_settings.scale_length
         result_mesh.transform(Matrix.Scale(1.0 / scene_scale, 4))
         result = bpy.data.objects.new(f"{source.name} · {settings.cell.title()} Lattice", result_mesh)
         result.matrix_world = stock.to_world @ Matrix.Scale(scene_scale, 4)
-        result_mesh.polygons.foreach_set("use_smooth", np.ones(len(result_mesh.polygons), dtype=np.bool_))
+        if settings.smooth_shading:
+            result_mesh.polygons.foreach_set("use_smooth", np.ones(len(result_mesh.polygons), dtype=np.bool_))
         result["lattice_source"] = source.name
         result["lattice_source_object"] = source
         result["lattice_cell"] = settings.cell
         result["lattice_voxel_mm"] = voxel
+        result["lattice_mesh_method"] = method
         result.color = (0.095, 0.52, 0.48, 1.0)
         collection.objects.link(result)
         return result

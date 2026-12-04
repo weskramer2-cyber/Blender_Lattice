@@ -1,7 +1,7 @@
 """Rasterize variable-radius struts and extract their shared volume boundary."""
 
 from itertools import permutations, product
-from math import isfinite, prod, sqrt
+from math import ceil, isfinite, prod, sqrt
 
 import numpy as np
 
@@ -148,13 +148,7 @@ def _extract_surface(field, origin, voxel):
     return vertices, faces.reshape(-1, 3)
 
 
-def mesh_from_beams(beams, voxel):
-    """Return vertex and outward triangle arrays for the union of beam volumes.
-
-    Each beam is (start_xyz, end_xyz, start_radius, end_radius). Coordinates,
-    radii, and voxel size use the same units. Positive radii are required.
-    A beam is the sweep of a sphere whose radius interpolates along its axis.
-    """
+def _beam_arrays(beams, voxel):
     if not isfinite(voxel) or voxel <= 0:
         raise ValueError("Voxel size must be positive.")
 
@@ -171,26 +165,60 @@ def mesh_from_beams(beams, voxel):
     if (radius <= 0).any():
         raise ValueError("Every beam radius must be positive.")
 
-    # Two voxels retain all distances needed to interpolate the surface while
-    # allowing the vast majority of samples to stay at the positive band limit.
+    return start, end, radius
+
+
+def _sample_bounds(start, end, radius, voxel):
     band = voxel * 2
     low = np.minimum(start - radius[:, :1], end - radius[:, 1:]) - band
     high = np.maximum(start + radius[:, :1], end + radius[:, 1:]) + band
     origin = np.floor(low.min(axis=0) / voxel) * voxel
     extent = np.ceil((high.max(axis=0) - origin) / voxel) + 1
-    if not np.isfinite(extent).all() or (extent > _MAX_SAMPLES).any() or prod(extent) > _MAX_SAMPLES:
-        raise VolumeBudgetError(f"The volume grid exceeds {_MAX_SAMPLES:,} samples. Increase voxel size.")
+    return low, high, origin, extent
+
+
+def _raster_field(start, end, radius, voxel, max_samples):
+    low, high, origin, extent = _sample_bounds(start, end, radius, voxel)
+    if not np.isfinite(extent).all() or (extent > max_samples).any() or prod(extent) > max_samples:
+        raise VolumeBudgetError(f"The volume grid exceeds {max_samples:,} samples. Increase voxel size.")
 
     shape = tuple(int(size) for size in extent)
-    field = np.full(shape, band, dtype=np.float32)
+    field = np.full(shape, 2 * voxel, dtype=np.float32)
     first = np.maximum(0, np.floor((low - origin) / voxel).astype(np.int64))
     last = np.minimum(shape, np.ceil((high - origin) / voxel).astype(np.int64) + 1)
     for a, b, (ra, rb), lo, hi in zip(start, end, radius, first, last):
         _rasterize(field, a, b, ra, rb, lo, hi, origin, voxel)
 
+    return field, origin
+
+
+def mesh_from_beams(beams, voxel):
+    """Build the triangulated union of tapered beam sweeps."""
+    start, end, radius = _beam_arrays(beams, voxel)
+    field, origin = _raster_field(start, end, radius, voxel, _MAX_SAMPLES)
     # Keep intersections away from grid vertices so separate edge keys cannot
     # produce coincident vertices or numerically collapsed triangles.
     epsilon = voxel * 0.001
     field[(field >= 0) & (field < epsilon)] = epsilon
     field[(field < 0) & (field > -epsilon)] = -epsilon
     return _extract_surface(field, origin, voxel)
+
+
+def preview_voxels(beams, voxel):
+    """Sample the beam volume without triangulating or applying the final Boolean."""
+    max_grid = 8_000_000
+    max_points = 100_000
+    start, end, radius = _beam_arrays(beams, voxel)
+    while True:
+        _, _, _, shape = _sample_bounds(start, end, radius, voxel)
+        if not np.isfinite(shape).all():
+            raise ValueError("The preview volume dimensions exceed the supported range.")
+        samples = prod(shape)
+        if samples <= max_grid:
+            break
+        voxel *= max(1.05, (samples / max_grid) ** (1 / 3))
+    field, origin = _raster_field(start, end, radius, voxel, max_grid)
+    occupied = np.flatnonzero(field.ravel() < 0.0)
+    stride = max(1, ceil(len(occupied) / max_points))
+    indices = np.column_stack(np.unravel_index(occupied[::stride], field.shape))
+    return origin + indices * voxel, voxel, stride > 1

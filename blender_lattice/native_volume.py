@@ -36,7 +36,7 @@ def _sample_beams(beams, voxel):
     return positions, radii
 
 
-def _configure_surface_nodes(tree, voxel):
+def _configure_surface_nodes(tree, voxel, adaptivity):
     tree.interface.new_socket(name="Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
     tree.interface.new_socket(name="Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
     source = tree.nodes.new("NodeGroupInput")
@@ -50,7 +50,7 @@ def _configure_surface_nodes(tree, voxel):
     sdf.inputs["Voxel Size"].default_value = voxel
     surface = tree.nodes.new("GeometryNodeGridToMesh")
     surface.inputs["Threshold"].default_value = 0.0
-    surface.inputs["Adaptivity"].default_value = _ADAPTIVITY
+    surface.inputs["Adaptivity"].default_value = adaptivity
     tree.links.new(source.outputs["Geometry"], points.inputs["Mesh"])
     tree.links.new(points.outputs["Points"], sdf.inputs["Points"])
     tree.links.new(radii.outputs["Attribute"], sdf.inputs["Radius"])
@@ -58,7 +58,7 @@ def _configure_surface_nodes(tree, voxel):
     tree.links.new(surface.outputs["Mesh"], result.inputs["Geometry"])
 
 
-def beam_volume(context, beams, voxel):
+def beam_volume(context, beams, voxel, adaptivity=_ADAPTIVITY):
     """Return a baked, unlinked mesh in the same units as the beam coordinates."""
     if not beams or not isfinite(voxel) or voxel <= 0:
         raise ValueError("Nonempty beams and a positive voxel size are required.")
@@ -75,7 +75,7 @@ def beam_volume(context, beams, voxel):
         obj = bpy.data.objects.new("Lattice beam volume", point_mesh)
         context.collection.objects.link(obj)
         tree = bpy.data.node_groups.new("Lattice volume surface", "GeometryNodeTree")
-        _configure_surface_nodes(tree, voxel)
+        _configure_surface_nodes(tree, voxel, adaptivity)
         obj.modifiers.new("Extract beam surface", "NODES").node_group = tree
         depsgraph = context.evaluated_depsgraph_get()
         evaluated = obj.evaluated_get(depsgraph)

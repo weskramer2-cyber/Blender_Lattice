@@ -1,31 +1,40 @@
 # Blender Lattice
 
-Blender Lattice turns a closed mesh solid into a beam lattice. The first example is an original curved soft pad for a humanoid robot's breastplate, with a solid lower mounting band.
+Blender Lattice turns a closed mesh solid into a beam lattice. The example is an original curved soft pad for a humanoid robot breastplate with a solid lower mounting band.
 
-## Try the breastplate
+## Preview before generating
 
-1. In Blender 4.5 or later, open **Edit → Preferences → Get Extensions**, open the menu at the top right, then choose **Install from Disk** and select the add-on ZIP.
-2. In the 3D View, press **N** and open the **Lattice** tab.
-3. Choose **Add Demo Breastplate**, then **Generate Lattice**. Press **Numpad .** to frame the active object if needed.
-4. Choose **Show Source** to select the solid again. In Edit Mode, use face selection and choose **Keep Selected Faces**, **Clear Selected Marks**, or **Select Marked Faces**.
+1. In Blender 4.5 or later, choose **Edit → Preferences → Get Extensions → Install from Disk** and select the add-on ZIP.
+2. Select a closed mesh solid, or choose **Add Demo Breastplate** in the **Lattice** tab of the 3D View sidebar. Press **N** if the sidebar is hidden. For a generated lattice, **Show Source** reveals the original solid.
+3. Choose your grid, unit cell, and target cell size. Open **Grid Placement** to set individual pitches, offsets, or rotation. Pitch overrides of zero use **Cell Size**. Cartesian and contour offsets shift the grid phase and extend coverage at the edges. Cylindrical offsets move the centerline and shift the axial phase.
+4. Choose **Grid**, **Beams**, or **Voxels**, then select **Update Preview**. The estimate includes the fitted counts, effective generation voxel size, and a rough range of triangulated faces. Edits invalidate the overlay. Update it again to check the changes.
+5. Choose **Generate Lattice** when the preview looks right. The new baked mesh is selected, the source goes out of view, and earlier results remain in the Outliner.
 
-The example .blend contains the source solid and baked lattice. The baked mesh is visible when the file opens, and a reference to the source lets the add-on switch back to it. Install the ZIP to generate or edit lattice settings. Both meshes can be inspected directly in Blender.
+**Grid** shows the mapped cell guide. In Cartesian and cylindrical modes this guide can extend outside the stock. **Beams** shows centerlines clipped against the source, with the net drawn in gold. **Voxels** shows sampled beam occupancy over the centerlines. On dense parts the preview may use coarser voxels and display a subset of the occupied points. The panel reports the preview voxel separately from the generation voxel. Generation still trims the full beam volume against the source.
 
-## Generate from your own solid
+## Grids and unit cells
 
-- Select a watertight mesh object and choose **Cubic**, **Body-Centered Cubic**, or **Octet**. **Cell Size** is the target pitch in millimeters. The grid uses evenly spaced cells across each fitted axis.
-- Use **Follow Contours** for pads with one continuous solid interval along the chosen local depth axis. Pick **Cartesian** for solids with internal gaps or overhangs along that axis. In contour mode, **Surface Net** connects the lattice nodes on the two mapped faces.
-- Use **Uniform** for one beam diameter, **Linear Gradient** for a start and end diameter along a local axis, or **Vertex Weights** to interpolate between those diameters with a source vertex group. Weight values come from the nearest stock surface. The surface net has its own diameter.
-- Mark faces in Edit Mode and set **Solid Face Depth** to keep a skin under the marked area. A depth of zero skips the skin.
-- **Voxel Size** defaults to automatic resolution at one-third of the smallest active beam diameter. A manual value above half that diameter also uses automatic resolution. Expand **Mesh Resolution** to enter a finer value or check the voxel size used for the last result.
+- **Follow Contours** bends a grid between two opposed faces. It works best with one continuous solid span through a pad along the chosen depth axis. Rotation and offsets move the grid within that plane.
+- **Cartesian** uses a straight grid. Use it for general solids, including solids with multiple spans along one axis.
+- **Cylindrical** wraps periodic cells around a local X, Y, or Z axis. Pitch controls set radial spacing, arc length at the outer rim, and axial spacing. The seam closes around the cylinder. The stock Boolean sets the final boundary.
+- **Cubic**, **Body-Centered Cubic**, and **Octet** tile each of those grids. **Voronoi** uses the edges of a seeded three-dimensional cell network on Cartesian and contour grids. Change the seed to preview a different arrangement.
 
-The add-on evaluates the source mesh, maps a shared-node line graph, rasterizes tapered beams into a signed-distance volume, and extracts their union as a mesh. When a fine lattice outgrows the dense mesher, supported Blender builds use sparse OpenVDB meshing at the same voxel size. Blender's Manifold Boolean solver adds the thickened marked faces and intersects the result with the original solid. Cleanup removes detached, sub-voxel Boolean fragments. Generation creates a new mesh and hides the source in the current viewport. Previous results can be unhidden in the Outliner.
+In **Beams and Surface Net**, choose a uniform diameter, a linear gradient along an object axis, or a source vertex group for thickness. Vertex weights are sampled from the nearest stock surface.
 
-## Prototype scope
+## Solid faces and surface net
 
-Contour mapping follows two opposed faces along one local axis. Cell shapes can stretch or compress as the distance between the faces changes. The surface net spans those opposing faces, with its perimeter trimmed to the same solid. Beam diameters are nominal. Small features and final mesh size depend on voxel resolution and source mesh quality.
+The demo blank comes with **426 premarked faces** along its lower mounting band. The orange preview shows the regions selected for solid skin. **Solid Faces → Depth** is how far that skin extends inward, and zero disables it.
 
-The breastplate is a geometry test. Compression response, material choice, fit on a robot, and printability need separate physical validation.
+- To keep specific faces, select the source, enter Edit Mode, select faces, and choose **Keep Selected Faces** in the Lattice tab. **Select Solid Faces** reveals the current marked and painted regions. **Clear Selected Marks** clears the explicit marks on the selected faces.
+- To paint a region, select the source and choose **Solid Faces → Paint Solid Faces**. It uses the selected vertex group or creates **Lattice Solid Faces**. A face qualifies when its mean vertex weight reaches the threshold and is above zero. Explicit marks and painted regions combine. Finish painting and update the preview to inspect the result.
+
+The surface net runs across the two mapped faces of a **Follow Contours** grid with a periodic unit cell. It connects the exposed nodes at the cell boundaries and uses its own beam diameter. Cubic and BCC nets follow the cell borders. Octet also connects the face centers. The net and inner beams merge before trimming, so the final surface still follows the part envelope. Cartesian, cylindrical, and Voronoi options use their cell edges without a separate net.
+
+## Mesh output
+
+**Mesh Output** exposes the mesher, voxel size, sparse mesh adaptivity, detached-fragment cleanup, and smooth shading. Automatic resolution uses one-third of the smallest active diameter. A manual voxel above half that diameter also uses automatic resolution. **Auto** uses the dense beam field and switches to sparse OpenVDB when needed and supported by Blender. Choose **Sparse OpenVDB** to try a coarser surface tessellation using **Adaptivity**. Higher adaptivity reduces triangles and can soften small beam details.
+
+The triangle estimate comes from beam surface area and voxel resolution. Junction overlap, clipping, preserved skin, and adaptivity affect the final count. Beam diameters are nominal. Printed dimensions, cushioning, and fit require physical validation.
 
 ## Develop locally
 
@@ -34,6 +43,10 @@ The add-on uses NumPy bundled with Blender. Run these from the repository root w
 ```powershell
 blender -b --factory-startup --python-exit-code 1 --python "$PWD/tests/smoke.py"
 blender -b --factory-startup --python-exit-code 1 --python "$PWD/tests/fine_breastplate.py"
+blender -b --factory-startup --python-exit-code 1 --python "$PWD/tests/test_preview.py"
+blender -b --factory-startup --python-exit-code 1 --python "$PWD/tests/test_solid_faces.py"
+blender -b --factory-startup --python-exit-code 1 --python "$PWD/tests/test_cylindrical_generation.py"
+blender -b --factory-startup --python-exit-code 1 --python "$PWD/tests/test_voronoi_integration.py"
 New-Item -ItemType Directory -Force dist
 blender --command extension build --source-dir "$PWD/blender_lattice" --output-dir "$PWD/dist"
 blender -b --factory-startup --python-exit-code 1 --python "$PWD/scripts/create_demo.py"
