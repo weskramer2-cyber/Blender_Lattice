@@ -349,10 +349,16 @@ def _check_auto_preview(grid, settings):
             raise PreviewDeferred("Large Voronoi preview. Click Update Preview.")
         return
     chords_per_cell = {"CUBIC": 4, "BCC": 9, "OCTET": 24}[settings.cell]
-    subdivisions = 8 if grid.flow else 6 if grid.contour else 1
+    subdivisions = 6 if grid.contour else 1
+    if grid.flow:
+        # BCC and Octet beams span at most half a cell along each axis.
+        edge_span = 1.0 if settings.cell == "CUBIC" else 0.5
+        pitch_u, pitch_v = (grid.pitch[axis] for axis in grid.planar)
+        planar_ratio = max(pitch_u, pitch_v) / min(pitch_u, pitch_v)
+        subdivisions = ceil(edge_span * max(8.0, 6.0 * planar_ratio))
     if settings.thickness_mode == "WEIGHT":
         subdivisions = max(4, subdivisions)
-    limit = 80_000 if grid.flow else 140_000
+    limit = 175_000 if grid.flow else 140_000
     if cells * chords_per_cell * subdivisions > limit:
         raise PreviewDeferred("Large grid preview. Click Update Preview.")
 

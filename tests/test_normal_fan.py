@@ -18,8 +18,8 @@ args = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
 repo = Path(args[0]) if args else Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(repo))
 import blender_lattice
-from blender_lattice.engine import Stock, _make_grid, prepare_lattice
-from blender_lattice.preview import preview_state
+from blender_lattice.engine import PreviewDeferred, Stock, _make_grid, prepare_lattice
+from blender_lattice.preview import preview_state, update_preview
 
 
 def mapped(grid, i, k, fraction):
@@ -98,7 +98,7 @@ def check_wire(context, source, settings, stock, anchors):
     settings.preview_mode = "GRID"
     before = len(bpy.data.objects), len(bpy.data.meshes)
     started = perf_counter()
-    assert bpy.ops.lattice.preview() == {"FINISHED"}
+    update_preview(context, source, settings, automatic=True)
     state, stale = preview_state(context, source)
     assert state is not None and not stale
     grid_points = state.geometries["grid"]
@@ -111,6 +111,22 @@ def check_wire(context, source, settings, stock, anchors):
     assert context.active_object == source and not source.hide_get()
     print(f"Wire shows {len(depth_points) // 2:,} depth chords and {len(grid_points) // 2:,} planar chords in "
           f"{perf_counter() - started:.2f} s", flush=True)
+
+
+def check_octet_auto_preview(context, source, settings):
+    settings.cell = "OCTET"
+    settings.cell_size_mm = 15.0
+    settings.preview_mode = "BEAMS"
+    state = update_preview(context, source, settings, automatic=True)
+    assert len(state.geometries["beams"]) and len(state.geometries["net"])
+    settings.cell_size_mm = 10.0
+    try:
+        update_preview(context, source, settings, automatic=True)
+    except PreviewDeferred:
+        assert preview_state(context, source) == (state, True)
+    else:
+        raise AssertionError("A denser 10 mm Octet preview should wait for manual refresh")
+    print("PASS: 15 mm Octet auto-refreshes and 10 mm Octet waits for manual refresh")
 
 
 def load_stock(context):
@@ -163,7 +179,8 @@ def main():
         print(f"Plan has {len(plan.beams):,} chords and shared 2 mm net anchors in "
               f"{perf_counter() - started:.2f} s", flush=True)
         check_wire(context, source, settings, plan.stock, anchors)
-        print("PASS: 10 mm Cubic breastplate fans inward, stays inside, and shares both net anchors")
+        print("PASS: 10 mm Cubic breastplate auto-refreshes, fans inward, and shares both net anchors")
+        check_octet_auto_preview(context, source, settings)
     finally:
         blender_lattice.unregister()
 
