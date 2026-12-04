@@ -20,7 +20,8 @@ from .volume import _MAX_SAMPLES, _MAX_TRIANGLES
 _SETTINGS = (
     "cell", "cell_size_mm", "mapping", "depth_axis", "normal_alignment", "grid_spin", "voronoi_seed",
     "thickness_mode", "diameter_mm", "end_diameter_mm", "gradient_axis", "weight_group",
-    "surface_net", "net_diameter_mm", "solid_weight_group", "solid_weight_threshold",
+    "surface_net", "cartesian_surface_net", "net_diameter_mm", "solid_weight_group",
+    "solid_weight_threshold",
     "preserve_depth_mm", "voxel_size_mm", "mesh_method", "mesh_adaptivity",
     "preview_mode", "preview_solid_faces", "use_edge_beams", "edge_beam_diameter_mm",
 )

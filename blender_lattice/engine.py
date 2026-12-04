@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 from itertools import product
-from math import ceil, prod
+from math import ceil, hypot, prod
 from statistics import median
 
 import bmesh
@@ -11,6 +11,7 @@ import numpy as np
 from mathutils import Matrix, Vector
 from mathutils.bvhtree import BVHTree
 
+from .cartesian_net import projected_net_paths, projection_step
 from .feature_edges import marked_edge_vertices
 from .graph import iter_lattice, iter_surface_net
 from .normal_flow import NormalFlow
@@ -118,7 +119,7 @@ class Grid:
         self.flow = NormalFlow(stock, self.direction) if settings.mapping == "NORMAL_FLOW" else None
         self.normal_alignment = settings.normal_alignment
         self.rays = {}
-        self.inset = settings.net_diameter_mm * 0.18 if surface_net_enabled(settings) else 0.0
+        self.inset = settings.net_diameter_mm * 0.18 if self.contour and surface_net_enabled(settings) else 0.0
         self.rotation = rotation
         inverse = rotation.transposed()
         if settings.grid_spin:
@@ -220,7 +221,9 @@ class Grid:
 
 
 def surface_net_enabled(settings):
-    return settings.mapping in {"CONTOUR", "NORMAL_FLOW"} and settings.cell != "VORONOI" and settings.surface_net
+    if settings.mapping == "CARTESIAN":
+        return settings.cartesian_surface_net
+    return settings.cell != "VORONOI" and settings.surface_net
 
 
 def effective_voxel(settings, include_edges=False):
@@ -293,19 +296,21 @@ def _beam_paths(stock, grid, settings):
     else:
         points, edges = iter_lattice(settings.cell, grid.counts)
     paths = dict.fromkeys(_graph_paths(points, edges), "beams")
-    if surface_net_enabled(settings):
+    use_net = surface_net_enabled(settings)
+    if grid.contour and use_net:
         points, edges = iter_surface_net(settings.cell, grid.counts, grid.axis)
         for pair in _graph_paths(points, edges):
             paths[pair] = "net"
 
     radius_start = 0.5 * settings.diameter_mm
     radius_end = 0.5 * settings.end_diameter_mm
+    net_radius = 0.5 * settings.net_diameter_mm
     gradient_axis = _AXIS[settings.gradient_axis]
     radii = {}
 
     def radius_at(point, is_net):
         if is_net:
-            return settings.net_diameter_mm * 0.5
+            return net_radius
         if settings.thickness_mode == "UNIFORM":
             return radius_start
         key = tuple(point)
@@ -325,6 +330,10 @@ def _beam_paths(stock, grid, settings):
         if is_net:
             net_segments.append(len(beams))
         beams.append((a, b, radius_at(a, is_net), radius_at(b, is_net)))
+    if not grid.contour and use_net:
+        projected = list(projected_net_paths(stock, grid, beams, net_radius))
+        net_segments.extend(range(len(beams), len(beams) + len(projected)))
+        beams.extend((a, b, net_radius, net_radius) for a, b in projected)
     return beams, net_segments
 
 
@@ -361,6 +370,13 @@ def _check_auto_preview(grid, settings):
     limit = 175_000 if grid.flow else 140_000
     if cells * chords_per_cell * subdivisions > limit:
         raise PreviewDeferred("Large grid preview. Click Update Preview.")
+    if not grid.contour and settings.cartesian_surface_net:
+        footprints_per_cell = {"CUBIC": 2, "BCC": 4, "OCTET": 8}[settings.cell]
+        footprint_cells = prod(grid.counts[axis] for axis in grid.planar)
+        span = hypot(*(grid.pitch[axis] for axis in grid.planar))
+        samples = ceil(span / projection_step(grid, 0.5 * settings.net_diameter_mm))
+        if 2 * footprint_cells * footprints_per_cell * samples > 140_000:
+            raise PreviewDeferred("Large projected net. Click Update Preview.")
 
 
 def prepare_lattice(context, source, settings, automatic=False):
@@ -489,6 +505,22 @@ def _validate_result(mesh, voxel, remove_slivers):
         check.free()
 
 
+def _beams_near_stock(stock, beams, direction, voxel):
+    """Skip beams whose entire voxelized capsule lies outside the trim solid."""
+    directions = (direction, -direction)
+    for beam in beams:
+        a, b, radius_a, radius_b = beam
+        midpoint = (a + b) * 0.5
+        reach = (b - a).length * 0.5 + max(radius_a, radius_b) + 2.0 * voxel
+        if stock.tree.find_nearest(midpoint, reach)[2] is not None:
+            yield beam
+            continue
+        # The bounding sphere misses the boundary. Keep it unless a ray
+        # reaches the exterior without crossing any surface.
+        if all(stock.tree.ray_cast(midpoint, ray)[2] is not None for ray in directions):
+            yield beam
+
+
 def build_lattice(context, source, settings):
     """Return a new, baked mesh without altering the source's geometry."""
 
@@ -511,7 +543,10 @@ def build_lattice(context, source, settings):
         return obj
 
     try:
-        volume_mesh, method = _mesh_beam_volume(context, plan.beams, voxel, settings)
+        beams = plan.beams
+        if not plan.grid.contour and settings.cartesian_surface_net:
+            beams = list(_beams_near_stock(stock, beams, plan.grid.direction, voxel))
+        volume_mesh, method = _mesh_beam_volume(context, beams, voxel, settings)
         work_meshes.append(volume_mesh)
         lattice = bpy.data.objects.new(volume_mesh.name, volume_mesh)
         work_objects.append(lattice)

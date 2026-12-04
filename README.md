@@ -20,13 +20,15 @@ These tools use the shape and connectivity available in the import. Where a desi
 
 Select the **Lattice** step. Choose a grid, cell type, and cell size. **Grid Placement** exposes axis pitch, offset, and rotation. A zero pitch override takes its value from **Cell Size**.
 
-**Follow Contours** starts with a grid in the plane perpendicular to **Pad Depth Axis**. For each sampled grid position, a straight ray along that axis finds the opposing surfaces. The through-thickness grid points sit at fractions of the distance between those two hits. The outer layers take the shapes of the front and back, while depth lines share the selected axis. On the breastplate the default axis is local Y, so the footprint is XZ and the straight segments are easiest to see from the side.
+**Straight Depth** (previously **Follow Contours**) starts with a grid in the plane perpendicular to **Pad Depth Axis**. For each sampled grid position, a straight ray along that axis finds the opposing surfaces. The through-thickness grid points sit at fractions of the distance between those two hits. The outer layers take the shapes of the front and back, while depth lines share the selected axis. On the breastplate the default axis is local Y, so the footprint is XZ and the straight segments are easiest to see from the side.
 
-**Surface Normals** follows the selected surface normals through the pad and shifts the opposite endpoint along the far face. On the breastplate this creates depth lines that fan inward in the XY view. Choose the front, back, or both faces to guide the direction. The normal deflection tapers near tight rims to keep the grid ordered inside the stock. Cyan lines highlight the depth direction in the Grid preview.
+**Normal-Aligned Depth** (previously **Surface Normals**) follows the selected surface normals through the pad and shifts the opposite endpoint along the far face. On the breastplate this creates depth lines that fan inward in the XY view. Choose the front, back, or both faces to guide the direction. The normal deflection tapers near tight rims to keep the grid ordered inside the stock. Cyan lines highlight the depth direction in the Grid preview.
 
 **Cartesian** uses a straight grid and clips the volume to the stock. Use it for solids with multiple separated spans through a depth axis.
 
-Cubic, Body-Centered Cubic, Octet, and seeded Voronoi are available. On a contour or surface-normal grid with a periodic unit cell, **Surface Net** connects shared beam nodes on the two outer layers. Gold shows this net. Teal shows the main beam centerlines and purple shows the marked edge beams. The net has its own diameter.
+Cubic, Body-Centered Cubic, Octet, and seeded Voronoi are available. Under **Beams and Surface Net**, turn on **Surface Net** to add front and back connections. In **Straight Depth** and **Normal-Aligned Depth** with a periodic unit cell, the net uses shared beam nodes on the two fitted outer layers. In **Cartesian**, the optional net projects the beam pattern onto the outer surfaces along **Net Depth Axis**. Cartesian has its own toggle and starts with it off.
+
+Set the net thickness with **Net Diameter**. The **Beams** preview uses gold for the net, teal for the main beam centerlines, and purple for marked edge beams.
 
 ## 3. Preview and generate
 

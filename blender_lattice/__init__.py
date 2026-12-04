@@ -40,14 +40,16 @@ class LatticeSettings(bpy.types.PropertyGroup):
     )
     mapping: EnumProperty(
         name="Grid",
-        items=(("CONTOUR", "Follow Contours", "Fit the depth layers between opposing faces along one fixed axis"),
-               ("CARTESIAN", "Cartesian", "Fit a straight grid to the solid and trim it to the boundary"),
-               ("NORMAL_FLOW", "Surface Normals", "Pair opposite surfaces along a normal-aligned through-thickness path")),
+        items=(("CONTOUR", "Straight Depth",
+                "Fit the depth layers to the front and back surfaces and keep the depth lines parallel to the pad axis"),
+               ("CARTESIAN", "Cartesian", "Fit a straight grid to the bounding box and trim the beams at the solid surface"),
+               ("NORMAL_FLOW", "Normal-Aligned Depth",
+                "Fit the depth layers to the front and back surfaces and bend the depth lines to meet the selected face normals")),
         default="CONTOUR",
     )
     depth_axis: EnumProperty(
         name="Pad Depth Axis", items=_AXES, default="Y",
-        description="Object axis pointing through the thickness of the pad",
+        description="Object-local axis through the pad thickness. Sets the front and back for netting and the axis of grid rotation",
     )
     normal_alignment: EnumProperty(
         name="Align Depth To",
@@ -161,7 +163,11 @@ class LatticeSettings(bpy.types.PropertyGroup):
     weight_group: StringProperty(name="Vertex Group")
     surface_net: BoolProperty(
         name="Surface Net", default=True,
-        description="Join matching beam nodes on the front and back mapped faces with a separate net",
+        description="Join shared beam nodes on the front and back fitted layers with a net",
+    )
+    cartesian_surface_net: BoolProperty(
+        name="Surface Net", default=False,
+        description="Project the beam pattern along the net depth axis onto the front and back surfaces",
     )
     net_diameter_mm: FloatProperty(
         name="Net Diameter", default=4.8, min=0.1, soft_max=20.0, precision=2,
@@ -572,6 +578,8 @@ class LATTICE_PT_main(bpy.types.Panel):
                 layout.label(text="Turn on overlays to see the preview.", icon="INFO")
             if "depth" in state.geometries:
                 layout.label(text="Cyan · through-thickness grid lines")
+            if settings.preview_mode == "BEAMS" and len(state.geometries["net"]):
+                layout.label(text="Gold · front and back surface net")
             if state.edge_count and settings.preview_mode == "BEAMS":
                 layout.label(text=f"Purple · {state.edge_count:,} edge beams")
 
@@ -628,10 +636,14 @@ class LATTICE_PT_beams(bpy.types.Panel):
             layout.prop(settings, "gradient_axis")
         if settings.thickness_mode == "WEIGHT" and source is not None:
             layout.prop_search(settings, "weight_group", source, "vertex_groups")
-        if settings.mapping in {"CONTOUR", "NORMAL_FLOW"} and settings.cell != "VORONOI":
+        if settings.mapping == "CARTESIAN":
+            layout.prop(settings, "cartesian_surface_net")
+            if settings.cartesian_surface_net:
+                layout.prop(settings, "depth_axis", text="Net Depth Axis")
+        elif settings.cell != "VORONOI":
             layout.prop(settings, "surface_net")
-            if surface_net_enabled(settings):
-                layout.prop(settings, "net_diameter_mm", text="Net Diameter (mm)")
+        if surface_net_enabled(settings):
+            layout.prop(settings, "net_diameter_mm", text="Net Diameter (mm)")
 
 
 class LATTICE_PT_mesh(bpy.types.Panel):
