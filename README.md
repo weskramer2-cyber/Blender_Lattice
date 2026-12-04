@@ -28,7 +28,7 @@ Select the **Lattice** step and choose a lattice. Cubic, Body-Centered Cubic and
 
 **Normal-Aligned Depth** (previously **Surface Normals**) follows the selected surface normals through the pad and shifts the opposite endpoint along the far face. On the breastplate this creates depth lines that fan inward in the XY view. Choose the front, back, or both faces to guide the direction. The normal deflection tapers near tight rims to keep the grid ordered inside the stock. Cyan lines highlight the depth direction in the Grid preview.
 
-**Radial Depth** wraps the grid around an automatically fitted centerline. Choose the **Cylinder Axis** along the part's length. The grid follows the arc and fits each cyan depth line through the wall. For a wraparound thigh shell, start with local Z. Under **Grid Placement**, adjust the two **Center Offsets**, **Arc Phase**, or the **Wall**, **Arc**, and **Axial** pitches. The preview lists the fitted center coordinates.
+**Radial Depth** wraps the grid around an automatically fitted centerline. Choose the **Cylinder Axis** along the part's length. The grid follows the arc and fits each cyan depth line through the wall. For a wraparound thigh shell, start with local Z. Under **Grid Placement**, adjust the two **Center Offsets**, **Arc Phase**, or the **Wall**, **Arc**, and **Axial** pitches. The preview lists the fitted center coordinates. Turn on **Edit Cylinder Axis** under **Grid Placement** to see the centerline and drag either arrow to shift it across the shell.
 
 **Cartesian** uses a straight grid and clips the volume to the stock. Use it when the part has separated spans that do not follow a single shell.
 

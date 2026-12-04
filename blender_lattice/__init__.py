@@ -15,7 +15,8 @@ from .demo import create_breastplate
 from .engine import build_lattice, build_lattice_steps, surface_net_enabled
 from .paint_inputs import color_face_indices, material_face_indices
 from .feature_edges import clear_edge_marks, detect_feature_edges, excluded_edge_indices, set_edge_marks
-from . import jobs, preview
+from . import jobs, preview, radial_axis_view
+from .radial_gizmo import LATTICE_GGT_radial_center
 from .preparation_ops import (
     LATTICE_OT_clean_selections, LATTICE_OT_prepare_mesh_copy, LATTICE_OT_show_original,
     activate_object as _activate, can_prepare as _can_prepare,
@@ -59,6 +60,10 @@ class LatticeSettings(bpy.types.PropertyGroup):
     radial_axis: EnumProperty(
         name="Cylinder Axis", items=_AXES, default="Z",
         description="Object-local axis along the length of the wraparound shell",
+    )
+    radial_edit_axis: BoolProperty(
+        name="Edit Cylinder Axis", default=False,
+        description="Show the fitted centerline and drag its two transverse offsets in the viewport",
     )
     radial_offset_mm: FloatVectorProperty(
         name="Center Offset", size=2, soft_min=-50.0, soft_max=50.0, precision=2,
@@ -798,6 +803,9 @@ class LATTICE_PT_grid(bpy.types.Panel):
         layout.enabled = jobs.active() is None
         _properties(layout)
         if settings.mapping == "RADIAL":
+            layout.prop(settings, "radial_edit_axis", toggle=True)
+            if settings.radial_edit_axis and not context.space_data.show_gizmo:
+                layout.label(text="Turn on viewport gizmos to drag the axis.", icon="INFO")
             for i, label in enumerate(("Wall", "Arc", "Axial")):
                 layout.prop(settings, "radial_pitch_mm", index=i, text=f"{label} Pitch (mm)")
             cross_axes = (axis for axis in "XYZ" if axis != settings.radial_axis)
@@ -892,7 +900,7 @@ _CLASSES = (
     LATTICE_OT_paint_solid_faces, LATTICE_OT_pick_solid_region, LATTICE_OT_find_feature_edges,
     LATTICE_OT_clear_preparation, LATTICE_OT_clean_selections, LATTICE_OT_prepare_mesh_copy,
     LATTICE_OT_show_original, LATTICE_OT_preview, LATTICE_OT_clear_preview, LATTICE_OT_mark_imported_surfaces,
-    LATTICE_PT_main, LATTICE_PT_grid, LATTICE_PT_beams, LATTICE_PT_mesh,
+    LATTICE_PT_main, LATTICE_PT_grid, LATTICE_PT_beams, LATTICE_PT_mesh, LATTICE_GGT_radial_center,
 )
 
 
@@ -919,9 +927,11 @@ def register():
     bpy.app.handlers.load_post.append(_migrate_preview_modes)
     jobs.register()
     preview.register()
+    radial_axis_view.register()
 
 
 def unregister():
+    radial_axis_view.unregister()
     jobs.unregister()
     preview.unregister()
     bpy.app.handlers.load_post.remove(_migrate_preview_modes)

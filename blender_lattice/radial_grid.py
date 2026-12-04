@@ -11,10 +11,10 @@ _AXES = {"X": 0, "Y": 1, "Z": 2}
 _EPS_MM = 0.0001
 
 
-def _fit_center(stock, vertices, axial, transverse):
+def fit_radial_center(vertices, triangles, axial, transverse):
     """Locate the axis with an area-weighted fit to projected face normals."""
     vertices = np.asarray(vertices, dtype=np.float64)
-    a, b, c = vertices[np.asarray(stock.triangles)].transpose(1, 0, 2)
+    a, b, c = vertices[np.asarray(triangles)].transpose(1, 0, 2)
     normals = np.cross(b - a, c - a)
     area = np.linalg.norm(normals, axis=1)
     side = (area > 1e-9) & (np.abs(normals[:, axial]) < 0.25 * area)
@@ -28,7 +28,7 @@ def _fit_center(stock, vertices, axial, transverse):
     points = ((a[side] + b[side] + c[side]) / 3.0)[:, transverse] - planar_center
     rhs = np.einsum("ij,ij->i", tangents, points)
     weights = area[side]
-    spread = max(stock.size[index] for index in transverse)
+    spread = max(np.ptp(vertices[:, transverse], axis=0))
     robust_width = max(0.01, 0.055 * spread)
 
     for _ in range(6):
@@ -58,7 +58,7 @@ class RadialGrid:
         self.axial = _AXES[settings.radial_axis]
         self.transverse = tuple(index for index in range(3) if index != self.axial)
         vertices = np.asarray(stock.vertices, dtype=np.float64)
-        fit = _fit_center(stock, vertices, self.axial, self.transverse)
+        fit = fit_radial_center(vertices, stock.triangles, self.axial, self.transverse)
         center = fit + np.asarray(settings.radial_offset_mm, dtype=np.float64)
         self.center = Vector((0.0, 0.0, 0.0))
         for index, value in zip(self.transverse, center):

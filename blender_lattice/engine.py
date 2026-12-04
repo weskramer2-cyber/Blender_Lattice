@@ -31,16 +31,20 @@ _MAX_CELLS = 12_000
 _RAY_EPSILON_MM = 0.0001
 
 
+def stock_mm_frame(world, mm_per_unit):
+    rotation = world.to_quaternion().to_matrix()
+    local_to_mm = (rotation.transposed() @ world.to_3x3()) * mm_per_unit
+    to_world = (rotation * (1.0 / mm_per_unit)).to_4x4()
+    to_world.translation = world.translation
+    return local_to_mm, to_world
+
+
 class Stock:
     """Evaluated source geometry in an orthogonal, object-aligned millimeter frame."""
 
     def __init__(self, context, source, settings):
         mm_per_unit = 1000.0 * context.scene.unit_settings.scale_length
-        world = source.matrix_world
-        rotation = world.to_quaternion().to_matrix()
-        local_to_mm = (rotation.transposed() @ world.to_3x3()) * mm_per_unit
-        self.to_world = (rotation * (1.0 / mm_per_unit)).to_4x4()
-        self.to_world.translation = world.translation
+        local_to_mm, self.to_world = stock_mm_frame(source.matrix_world, mm_per_unit)
         evaluated = source.evaluated_get(context.evaluated_depsgraph_get())
         mesh = evaluated.data
         self.vertices = [local_to_mm @ vertex.co for vertex in mesh.vertices]
