@@ -502,8 +502,8 @@ def _draw_preparation(layout, context, source, settings):
     if state is not None:
         edges.label(text=f"Purple · {state.edge_count:,} marked edges")
 
-    layout.label(text="Click to mark · Shift-click to erase")
-    layout.label(text="Press Esc to finish picking")
+    layout.label(text="Click a patch · Ctrl-click one face")
+    layout.label(text="Shift-click to erase · Esc to finish")
 
 
 class LATTICE_PT_main(bpy.types.Panel):

@@ -7,6 +7,7 @@ from math import cos, radians, sin
 from pathlib import Path
 import sys
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import bpy
 from mathutils import Matrix, Vector
@@ -115,12 +116,37 @@ def check_modal_screen_membership():
     print("PASS: modal navigation, Escape, and error recovery use real Blender area RNA")
 
 
+def check_single_facet_pick():
+    context = bpy.context
+    window = context.window
+    area = next(candidate for candidate in window.screen.areas if candidate.type == "VIEW_3D")
+    source = context.active_object
+    operator = picker.LATTICE_OT_pick_solid_region
+    session = SimpleNamespace(
+        _source=source, _area=area, _window=window, _changed=False,
+        target="FACE", action="ADD", report=lambda *_: None,
+    )
+    event = SimpleNamespace(type="LEFTMOUSE", value="PRESS", ctrl=True, shift=False)
+    region = next(r for r in area.regions if r.type == "WINDOW")
+    with patch.object(picker, "_view_at", return_value=(region, None, None)), (
+        patch.object(picker, "_pick", return_value=0)
+    ):
+        assert operator._handle_event(session, context, event) == {"RUNNING_MODAL"}
+        marks = source.data.attributes[picker.PRESERVE_ATTRIBUTE]
+        assert {index for index, flag in enumerate(marks.data) if flag.value} == {0}
+        event.shift = True
+        assert operator._handle_event(session, context, event) == {"RUNNING_MODAL"}
+        assert not any(flag.value for flag in marks.data)
+    print("PASS: Ctrl-click and Ctrl-Shift-click mark and erase a single facet")
+
+
 def main():
     bpy.utils.register_class(picker.LATTICE_OT_pick_solid_region)
     try:
         check_linked_region()
         check_viewport_rays()
         check_modal_screen_membership()
+        check_single_facet_pick()
     finally:
         bpy.utils.unregister_class(picker.LATTICE_OT_pick_solid_region)
 

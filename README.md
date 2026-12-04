@@ -14,7 +14,7 @@ Install the ZIP from **Edit → Preferences → Get Extensions → Install from 
 - **Include Marked Edges** controls whether those edge centerlines join the lattice. They have their own **Diameter**. The source solid trims them along with the other beams.
 - Existing files can still use a painted face mask. The preparation UI shows its group only when one is already assigned. Erasing an explicit face mark leaves the existing painted membership in effect.
 
-These tools use the shape and connectivity available in the import. Finer tessellation gives you more local control where a desired boundary crosses a coarse triangle.
+These tools use the shape and connectivity available in the import. Where a desired boundary crosses a coarse triangle, set **Target Edge** when preparing the copy, then **Ctrl-click** to mark a single face. **Ctrl-Shift-click** erases a single face.
 
 ## 2. Choose how the grid follows the solid
 

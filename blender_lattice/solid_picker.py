@@ -173,10 +173,11 @@ class LATTICE_OT_pick_solid_region(bpy.types.Operator):
         self._workspace = context.workspace
         self._changed = False
         noun = "a face region" if self.target == "FACE" else "an edge"
+        facet_hint = " · Ctrl for one facet" if self.target == "FACE" else ""
         click_action, shift_action = ("mark", "clear") if self.action == "ADD" else ("clear", "mark")
         try:
             self._workspace.status_text_set(
-                f"Click {noun} to {click_action} · Shift-click to {shift_action} · Esc or right-click to finish"
+                f"Click {noun} to {click_action} · Shift-click to {shift_action}{facet_hint} · Esc to finish"
             )
             self._window.cursor_modal_set("CROSSHAIR")
             if context.window_manager.modal_handler_add(self):
@@ -237,10 +238,13 @@ class LATTICE_OT_pick_solid_region(bpy.types.Operator):
 
             marked = (self.action == "ADD") != event.shift
             if self.target == "FACE":
-                normal_matrix = source.matrix_world.to_3x3().inverted_safe().transposed()
-                settings = context.scene.lattice_settings
-                indices = linked_face_indices(source.data, index, settings.prepare_face_angle,
-                                              normal_matrix, settings.prepare_normal_smoothing)
+                if event.ctrl:
+                    indices = {index}
+                else:
+                    normal_matrix = source.matrix_world.to_3x3().inverted_safe().transposed()
+                    settings = context.scene.lattice_settings
+                    indices = linked_face_indices(source.data, index, settings.prepare_face_angle,
+                                                  normal_matrix, settings.prepare_normal_smoothing)
                 count = set_face_marks(source.data, indices, marked)
             else:
                 count = set_edge_marks(source.data, {index}, marked)
