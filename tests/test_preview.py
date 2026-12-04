@@ -105,16 +105,55 @@ def check_modes(context, source):
 
     settings.preview_mode = "BEAMS"
     beams = refresh(context, source)
-    assert set(beams.geometries) == {"beams", "net", "solid"}
+    assert set(beams.geometries) == {"beams", "net", "edges", "solid"}
     assert all(len(beams.geometries[kind]) > 0 for kind in ("beams", "net"))
-    settings.preview_mode = "VOXELS"
-    voxels = refresh(context, source)
-    assert len(voxels.geometries["voxels"]) > 0
-    assert voxels.preview_voxel is not None and voxels.preview_voxel >= voxels.voxel
-    print(
-        f"PASS: Grid, Beams + Net, and Voxels previews ({len(voxels.geometries['voxels']):,} samples), "
-        "settings and transform invalidation, painted and marked faces, no Blender datablock changes"
-    )
+    assert not len(beams.geometries["edges"])
+    print("PASS: Grid and Beams previews, settings and transform invalidation, and no datablock changes")
+
+
+def check_auto_refresh(context, source):
+    settings = context.scene.lattice_settings
+    settings.workflow_step = "LATTICE"
+    settings.auto_preview = True
+    previous_view = preview._lattice_view
+    previous_clock = preview.monotonic
+    now = [0.0]
+    try:
+        preview._lattice_view = lambda window: next(a for a in window.screen.areas if a.type == "VIEW_3D")
+        preview.monotonic = lambda: now[0]
+        preview.clear_preview(context)
+        before = snapshots(context, source)
+
+        def tick_after_change():
+            preview._preview_tick()
+            now[0] += 0.35
+            preview._preview_tick()
+
+        settings.preview_mode = "GRID"
+        tick_after_change()
+        grid, stale = preview.preview_state(context, source)
+        assert grid is not None and not stale and "grid" in grid.geometries
+        settings.grid_offset_mm = (3.5, 0.0, 0.0)
+        tick_after_change()
+        updated, stale = preview.preview_state(context, source)
+        assert updated is not grid and not stale
+        assert not np.array_equal(grid.geometries["grid"], updated.geometries["grid"])
+
+        settings.grid_pitch_mm = (0.0, 0.0, 0.0)
+        settings.cell = "VORONOI"
+        settings.cell_size_mm = 2.8
+        tick_after_change()
+        assert preview.preview_state(context, source) == (updated, True)
+        assert "Click Update Preview" in preview.auto_notice(context, source, settings)
+        assert snapshots(context, source) == before
+        print("PASS: debounce tracks parameter edits and defers an expensive Voronoi preview")
+    finally:
+        preview._lattice_view = previous_view
+        preview.monotonic = previous_clock
+        settings.cell = "BCC"
+        settings.cell_size_mm = 12.0
+        settings.grid_offset_mm = (0.0, 0.0, 0.0)
+        settings.preview_mode = "BEAMS"
 
 
 def check_generation(context, source):
@@ -141,6 +180,7 @@ def main():
         context.scene.unit_settings.scale_length = 1.0
         source = create_stock(context)
         check_modes(context, source)
+        check_auto_refresh(context, source)
         check_generation(context, source)
     finally:
         blender_lattice.unregister()

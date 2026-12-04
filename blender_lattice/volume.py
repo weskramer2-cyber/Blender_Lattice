@@ -1,7 +1,7 @@
 """Rasterize variable-radius struts and extract their shared volume boundary."""
 
 from itertools import permutations, product
-from math import ceil, isfinite, prod, sqrt
+from math import isfinite, prod, sqrt
 
 import numpy as np
 
@@ -202,23 +202,3 @@ def mesh_from_beams(beams, voxel):
     field[(field >= 0) & (field < epsilon)] = epsilon
     field[(field < 0) & (field > -epsilon)] = -epsilon
     return _extract_surface(field, origin, voxel)
-
-
-def preview_voxels(beams, voxel):
-    """Sample the beam volume without triangulating or applying the final Boolean."""
-    max_grid = 8_000_000
-    max_points = 100_000
-    start, end, radius = _beam_arrays(beams, voxel)
-    while True:
-        _, _, _, shape = _sample_bounds(start, end, radius, voxel)
-        if not np.isfinite(shape).all():
-            raise ValueError("The preview volume dimensions exceed the supported range.")
-        samples = prod(shape)
-        if samples <= max_grid:
-            break
-        voxel *= max(1.05, (samples / max_grid) ** (1 / 3))
-    field, origin = _raster_field(start, end, radius, voxel, max_grid)
-    occupied = np.flatnonzero(field.ravel() < 0.0)
-    stride = max(1, ceil(len(occupied) / max_points))
-    indices = np.column_stack(np.unravel_index(occupied[::stride], field.shape))
-    return origin + indices * voxel, voxel, stride > 1

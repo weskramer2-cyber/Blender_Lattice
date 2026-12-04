@@ -11,8 +11,9 @@ import numpy as np
 from mathutils import Matrix, Vector
 from mathutils.bvhtree import BVHTree
 
-from .cylindrical import CylindricalGrid
+from .feature_edges import marked_edge_vertices
 from .graph import iter_lattice, iter_surface_net
+from .normal_flow import NormalFlow
 from .native_volume import beam_volume, supports_sparse_volume
 from .solid_faces import preserved_face_indices
 from .volume import VolumeBudgetError, mesh_from_beams
@@ -66,6 +67,7 @@ class Stock:
             mesh, source, settings.solid_weight_group, settings.solid_weight_threshold,
         )
         self.preserved = [self.faces[i] for i in sorted(self.preserved_ids)]
+        self.feature_edges = marked_edge_vertices(mesh)
 
         mesh.calc_loop_triangles()
         self.triangles = [tuple(triangle.vertices) for triangle in mesh.loop_triangles]
@@ -112,7 +114,10 @@ class Grid:
         self.axis = _AXIS[settings.depth_axis]
         self.planar = tuple(axis for axis in range(3) if axis != self.axis)
         self.direction = Vector(tuple(float(axis == self.axis) for axis in range(3)))
-        self.contour = settings.mapping == "CONTOUR"
+        self.contour = settings.mapping in {"CONTOUR", "NORMAL_FLOW"}
+        self.flow = NormalFlow(stock, self.direction) if settings.mapping == "NORMAL_FLOW" else None
+        self.normal_alignment = settings.normal_alignment
+        self.normal_limit = 0.5 * min(pitches[axis] for axis in self.planar)
         self.rays = {}
         self.inset = settings.net_diameter_mm * 0.18 if surface_net_enabled(settings) else 0.0
         self.rotation = rotation
@@ -138,7 +143,7 @@ class Grid:
                 world = self.center + rotation @ location
                 interval = self.column(world[u], world[v])
                 if interval:
-                    depths.append(interval[1] - interval[0])
+                    depths.append(interval.span if self.flow else interval[1] - interval[0])
             if not depths:
                 raise ValueError("No pad thickness was found on this depth axis. Try Cartesian or another axis.")
             self.spans[self.axis] = median(depths)
@@ -167,12 +172,14 @@ class Grid:
         origin = stock.low.copy()
         origin[self.planar[0]], origin[self.planar[1]] = u, v
         origin[depth] -= 1.0
-        front, _, _, _ = stock.tree.ray_cast(origin, self.direction, stock.size[depth] + 2.0)
+        front_hit = stock.tree.ray_cast(origin, self.direction, stock.size[depth] + 2.0)
+        front = front_hit[0]
         if front is None:
             return None
 
         origin[depth] = stock.high[depth] + 1.0
-        back, _, _, _ = stock.tree.ray_cast(origin, -self.direction, stock.size[depth] + 2.0)
+        back_hit = stock.tree.ray_cast(origin, -self.direction, stock.size[depth] + 2.0)
+        back = back_hit[0]
         if back is None or back[depth] - front[depth] <= 4.0 * _RAY_EPSILON_MM:
             return None
 
@@ -182,6 +189,8 @@ class Grid:
             return None
         if abs(first_exit[depth] - back[depth]) > 10.0 * _RAY_EPSILON_MM:
             raise ValueError("A contour ray crosses multiple solid spans. Use Cartesian mapping or another depth axis.")
+        if self.flow:
+            return self.flow.column(front_hit, back_hit, self.normal_alignment, lateral_limit_mm=self.normal_limit)
         return front[depth], back[depth]
 
     def map(self, point):
@@ -192,9 +201,12 @@ class Grid:
             interval = self.column(*(mapped[axis] for axis in self.planar))
             if interval is None:
                 return None
+            fraction = point[self.axis] / self.counts[self.axis]
+            if self.flow:
+                return interval.map(fraction, min(self.inset, 0.22 * interval.span))
             front, back = interval
             inset = min(self.inset, 0.22 * (back - front))
-            mapped[self.axis] = front + inset + (point[self.axis] / self.counts[self.axis]) * (back - front - 2.0 * inset)
+            mapped[self.axis] = front + inset + fraction * (back - front - 2.0 * inset)
         return mapped
 
     def trim_end(self, inside, outside, mapped_inside):
@@ -209,15 +221,17 @@ class Grid:
 
 
 def surface_net_enabled(settings):
-    return settings.mapping == "CONTOUR" and settings.cell != "VORONOI" and settings.surface_net
+    return settings.mapping in {"CONTOUR", "NORMAL_FLOW"} and settings.cell != "VORONOI" and settings.surface_net
 
 
-def effective_voxel(settings):
+def effective_voxel(settings, include_edges=False):
     diameters = [settings.diameter_mm]
     if settings.thickness_mode != "UNIFORM":
         diameters.append(settings.end_diameter_mm)
     if surface_net_enabled(settings):
         diameters.append(settings.net_diameter_mm)
+    if include_edges:
+        diameters.append(settings.edge_beam_diameter_mm)
     smallest = min(diameters)
     requested = settings.voxel_size_mm
     return requested if 0.0 < requested <= smallest / 2.0 else smallest / 3.0
@@ -226,37 +240,23 @@ def effective_voxel(settings):
 def _make_grid(stock, settings):
     pitches = tuple(value or settings.cell_size_mm for value in settings.grid_pitch_mm)
     offset = Vector(settings.grid_offset_mm)
-    axis = settings.cylinder_axis if settings.mapping == "CYLINDRICAL" else settings.depth_axis
-    rotation = Matrix.Rotation(settings.grid_spin, 3, axis)
-    if settings.mapping == "CYLINDRICAL":
-        if settings.cell == "VORONOI":
-            raise ValueError("Voronoi works with Cartesian or Follow Contours. Choose a periodic unit cell for Cylindrical.")
-        grid = CylindricalGrid(stock, settings, pitches=pitches, offset=offset, rotation=rotation)
-    else:
-        grid = Grid(stock, settings, pitches, offset, rotation)
+    rotation = Matrix.Rotation(settings.grid_spin, 3, settings.depth_axis)
+    grid = Grid(stock, settings, pitches, offset, rotation)
     if prod(grid.counts) > _MAX_CELLS:
         raise ValueError("The grid exceeds 12,000 cells. Increase Cell Size or an axis pitch.")
     return grid
 
 
-def mapped_paths(grid, paths, settings, voxel):
+def mapped_paths(grid, paths, settings):
     """Yield the same mapped chords for guides, beams, and generation."""
-    seen = set()
-    cylindrical = settings.mapping == "CYLINDRICAL"
     for start, end, is_net in paths:
-        if cylindrical:
-            key = grid.path_key(start, end)
-            if key in seen or key[0] == key[1]:
-                continue
-            seen.add(key)
-
         delta = tuple(b - a for a, b in zip(start, end))
         steps = 1
         if grid.contour:
             planar_span = max(abs(delta[axis]) * grid.pitch[axis] for axis in grid.planar)
             steps = max(1, ceil(planar_span / (min(grid.pitch[axis] for axis in grid.planar) / 6.0)))
-        elif cylindrical:
-            steps = grid.subdivisions(start, end, max(1e-4, voxel * 0.25))
+            if grid.flow:
+                steps = max(steps, ceil(abs(delta[grid.axis]) * 8.0))
         if settings.thickness_mode == "WEIGHT" and not is_net:
             steps = max(4, steps)
 
@@ -279,13 +279,13 @@ def _graph_paths(points, edges):
     return (tuple(sorted((points[a], points[b]))) for a, b in edges)
 
 
-def guide_paths(grid, settings, voxel):
+def guide_paths(grid, settings):
     points, edges = iter_lattice("CUBIC", grid.counts)
     paths = ((start, end, False) for start, end in _graph_paths(points, edges))
-    return mapped_paths(grid, paths, settings, voxel)
+    return mapped_paths(grid, paths, settings)
 
 
-def _beam_paths(stock, grid, settings, voxel):
+def _beam_paths(stock, grid, settings):
     if settings.cell == "VORONOI":
         points, edges = iter_voronoi(grid.counts, settings.voronoi_seed, spacing=grid.pitch)
     else:
@@ -318,7 +318,7 @@ def _beam_paths(stock, grid, settings, voxel):
 
     beams = []
     net_segments = []
-    for a, b, is_net in mapped_paths(grid, ((a, b, net) for (a, b), net in paths.items()), settings, voxel):
+    for a, b, is_net in mapped_paths(grid, ((a, b, net) for (a, b), net in paths.items()), settings):
         if is_net:
             net_segments.append(len(beams))
         beams.append((a, b, radius_at(a, is_net), radius_at(b, is_net)))
@@ -331,17 +331,49 @@ class LatticePlan:
     grid: object
     beams: list
     net_segments: list
+    feature_start: int
     voxel: float
 
 
-def prepare_lattice(context, source, settings):
+class PreviewDeferred(ValueError):
+    """A potentially slow plan is deferred to the explicit preview button."""
+
+
+def _check_auto_preview(grid, settings):
+    cells = prod(grid.counts)
+    if settings.cell == "VORONOI":
+        if cells > 650:
+            raise PreviewDeferred("Large Voronoi preview. Click Update Preview.")
+        return
+    chords_per_cell = {"CUBIC": 4, "BCC": 9, "OCTET": 24}[settings.cell]
+    subdivisions = 8 if grid.flow else 6 if grid.contour else 1
+    if settings.thickness_mode == "WEIGHT":
+        subdivisions = max(4, subdivisions)
+    limit = 80_000 if grid.flow else 140_000
+    if cells * chords_per_cell * subdivisions > limit:
+        raise PreviewDeferred("Large grid preview. Click Update Preview.")
+
+
+def prepare_lattice(context, source, settings, automatic=False):
+    if automatic and len(source.data.polygons) > 80_000:
+        raise PreviewDeferred("Detailed source mesh. Click Update Preview.")
     stock = Stock(context, source, settings)
     grid = _make_grid(stock, settings)
-    voxel = effective_voxel(settings)
-    beams, net_segments = _beam_paths(stock, grid, settings, voxel)
+    if automatic:
+        _check_auto_preview(grid, settings)
+    use_edges = settings.use_edge_beams and bool(stock.feature_edges)
+    voxel = effective_voxel(settings, use_edges)
+    beams, net_segments = _beam_paths(stock, grid, settings)
+    feature_start = len(beams)
+    if use_edges:
+        radius = settings.edge_beam_diameter_mm * 0.5
+        for i, j in stock.feature_edges:
+            a, b = stock.vertices[i], stock.vertices[j]
+            if (a - b).length > 1e-5:
+                beams.append((a, b, radius, radius))
     if not beams:
         raise ValueError("No beams fit this solid. Try a smaller cell size or another depth axis.")
-    return LatticePlan(stock, grid, beams, net_segments, voxel)
+    return LatticePlan(stock, grid, beams, net_segments, feature_start, voxel)
 
 
 def _new_mesh(name, vertices, faces):

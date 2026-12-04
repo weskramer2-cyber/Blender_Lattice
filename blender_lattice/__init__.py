@@ -1,7 +1,10 @@
 """Blender sidebar for generating lattice meshes from solid stock."""
 
+from math import pi, radians
+
 import bmesh
 import bpy
+from bpy.app.handlers import persistent
 from bpy.props import (
     BoolProperty, EnumProperty, FloatProperty, FloatVectorProperty, IntProperty,
     PointerProperty, StringProperty,
@@ -9,8 +12,10 @@ from bpy.props import (
 
 from .demo import create_breastplate
 from .engine import build_lattice, surface_net_enabled
+from .feature_edges import detect_feature_edges, marked_edge_indices, set_edge_marks
 from . import preview
 from .solid_faces import LATTICE_OT_paint_solid_faces, PRESERVE_ATTRIBUTE, preserved_edit_faces
+from .solid_picker import LATTICE_OT_pick_solid_region, set_face_marks
 
 
 _AXES = (("X", "X", "Local X"), ("Y", "Y", "Local Y"), ("Z", "Z", "Local Z"))
@@ -31,16 +36,22 @@ class LatticeSettings(bpy.types.PropertyGroup):
     )
     mapping: EnumProperty(
         name="Grid",
-        items=(("CONTOUR", "Follow Contours", "Bend the grid between two opposing surfaces of a pad"),
+        items=(("CONTOUR", "Follow Contours", "Fit the depth layers between opposing faces along one fixed axis"),
                ("CARTESIAN", "Cartesian", "Fit a straight grid to the solid and trim it to the boundary"),
-               ("CYLINDRICAL", "Cylindrical", "Wrap a radial and angular grid around a local axis")),
+               ("NORMAL_FLOW", "Surface Normals", "Curve depth lines toward the front or back surface normal")),
         default="CONTOUR",
     )
     depth_axis: EnumProperty(
         name="Pad Depth Axis", items=_AXES, default="Y",
         description="Object axis pointing through the thickness of the pad",
     )
-    cylinder_axis: EnumProperty(name="Cylinder Axis", items=_AXES, default="Z")
+    normal_alignment: EnumProperty(
+        name="Align Depth To",
+        items=(("BOTH", "Both Faces", "Align each end of the depth line to its surface normal"),
+               ("FRONT", "Front Face", "Align at the negative end of the depth axis"),
+               ("BACK", "Back Face", "Align at the positive end of the depth axis")),
+        default="BOTH",
+    )
     grid_pitch_mm: FloatVectorProperty(
         name="Axis Pitch", size=3, min=0.0, soft_max=100.0, default=(0.0, 0.0, 0.0), precision=2,
         description="Target pitch per grid axis in millimeters. Zero uses Cell Size",
@@ -54,11 +65,37 @@ class LatticeSettings(bpy.types.PropertyGroup):
         description="Rotate the grid around the chosen local axis",
     )
     voronoi_seed: IntProperty(name="Seed", default=42, min=0, max=2_147_483_647)
+    workflow_step: EnumProperty(
+        name="Workflow",
+        items=(("PREPARE", "Prepare Solid", "Pick faces and edges on the source solid"),
+               ("LATTICE", "Lattice", "Set the grid and beams, preview, and generate")),
+        default="PREPARE",
+    )
+    prepare_face_angle: FloatProperty(
+        name="Face Angle", subtype="ANGLE", min=0.0, max=pi, default=radians(20.0),
+        description="Maximum normal deviation for connected polygons in a picked face patch",
+    )
+    feature_angle: FloatProperty(
+        name="Edge Angle", subtype="ANGLE", min=radians(1.0), max=pi, default=radians(40.0),
+        description="Minimum normal turn across a sharp edge or rounded fillet",
+    )
+    feature_reach_mm: FloatProperty(
+        name="Fillet Reach", min=0.0, soft_max=30.0, default=10.0, precision=2,
+        description="Maximum cross-section distance in millimeters for detecting turns across rounded edges",
+    )
+    use_edge_beams: BoolProperty(
+        name="Include Marked Edges", default=True,
+        description="Convert the source's marked edges to beams before trimming",
+    )
+    edge_beam_diameter_mm: FloatProperty(name="Edge Diameter", min=0.1, soft_max=20.0, default=4.8, precision=2)
+    auto_preview: BoolProperty(
+        name="Auto Preview", default=True,
+        description="Refresh lightweight previews after changes. Large jobs wait for Update Preview",
+    )
     preview_mode: EnumProperty(
         name="Preview",
         items=(("GRID", "Grid", "Show the mapped cell guide before final boundary trimming"),
-               ("BEAMS", "Beams", "Show the clipped beam and net centerlines"),
-               ("VOXELS", "Voxels", "Show sampled beam occupancy without building a surface mesh")),
+               ("BEAMS", "Beams", "Show the clipped beam, net, and marked edge centerlines")),
         default="BEAMS",
     )
     preview_solid_faces: BoolProperty(
@@ -185,11 +222,11 @@ class LATTICE_OT_generate(bpy.types.Operator):
                 source.hide_set(True)
             wm.progress_end()
 
-        preview.clear_preview(context)
         _activate(context, result)
         source.hide_set(True)
         if active != source:
             active.hide_set(True)
+        preview.clear_preview(context)
         requested = context.scene.lattice_settings.voxel_size_mm
         applied = result["lattice_voxel_mm"]
         if requested > applied + 1e-6:
@@ -291,6 +328,69 @@ class LATTICE_OT_select_marked(bpy.types.Operator):
         return {"FINISHED"}
 
 
+def _can_prepare(context):
+    source = context.active_object
+    return (context.mode == "OBJECT" and source is not None and source.type == "MESH"
+            and source.is_editable and source.data.is_editable and _source_object(source) == source
+            and source.visible_get())
+
+
+class LATTICE_OT_find_feature_edges(bpy.types.Operator):
+    bl_idname = "lattice.find_feature_edges"
+    bl_label = "Find Feature Edges"
+    bl_description = "Add sharp edges and fillet ridges detected with the current angle and reach"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return _can_prepare(context)
+
+    def execute(self, context):
+        source = context.active_object
+        settings = context.scene.lattice_settings
+        scale = 1000.0 * context.scene.unit_settings.scale_length
+        transform = (source.matrix_world.to_3x3() * scale).to_4x4()
+        try:
+            candidates = detect_feature_edges(source.data, settings.feature_angle, settings.feature_reach_mm,
+                                              transform=transform)
+            added = set_edge_marks(source.data, candidates)
+        except (ValueError, RuntimeError) as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+        preview.invalidate(context)
+        preview.update_preparation(context, source, settings)
+        self.report({"INFO"}, f"Found {len(candidates):,} edges and added {added:,} new marks.")
+        return {"FINISHED"}
+
+
+class LATTICE_OT_clear_preparation(bpy.types.Operator):
+    bl_idname = "lattice.clear_preparation"
+    bl_label = "Clear Marks"
+    bl_description = "Clear all marks of the chosen type on the source mesh"
+    bl_options = {"REGISTER", "UNDO"}
+
+    target: EnumProperty(items=(("FACE", "Faces", "Clear explicit face marks"),
+                                ("EDGE", "Edges", "Clear beam edge marks")))
+
+    @classmethod
+    def poll(cls, context):
+        return _can_prepare(context)
+
+    def invoke(self, context, event):
+        return context.window_manager.invoke_confirm(self, event)
+
+    def execute(self, context):
+        source = context.active_object
+        mesh = source.data
+        if self.target == "FACE":
+            set_face_marks(mesh, range(len(mesh.polygons)), marked=False)
+        else:
+            set_edge_marks(mesh, marked_edge_indices(mesh), marked=False)
+        preview.invalidate(context)
+        preview.update_preparation(context, source, context.scene.lattice_settings)
+        return {"FINISHED"}
+
+
 class LATTICE_OT_preview(bpy.types.Operator):
     bl_idname = "lattice.preview"
     bl_label = "Update Preview"
@@ -324,6 +424,46 @@ def _properties(layout):
     layout.use_property_decorate = False
 
 
+def _draw_preparation(layout, context, source, settings):
+    if source is None:
+        layout.label(text="Select a closed mesh solid.", icon="INFO")
+        layout.operator("lattice.add_breastplate", icon="ADD")
+        return
+    if context.active_object != source:
+        layout.label(text="Show the source solid to pick its faces and edges.", icon="INFO")
+        return
+
+    state = preview.preparation_state(context, source)
+    faces = layout.box()
+    faces.label(text="Faces to Keep Solid", icon="FACESEL")
+    faces.prop(settings, "prepare_face_angle")
+    faces.prop(settings, "preserve_depth_mm", text="Solid Depth (mm)")
+    row = faces.row(align=True)
+    row.operator("lattice.pick_solid_region", text="Pick Face Patches").target = "FACE"
+    row.operator("lattice.clear_preparation", text="", icon="TRASH").target = "FACE"
+    if state is not None:
+        faces.label(text=f"Orange · {state.solid_faces:,} marked faces")
+    if settings.solid_weight_group:
+        faces.prop_search(settings, "solid_weight_group", source, "vertex_groups", text="Legacy Mask")
+
+    edges = layout.box()
+    edges.label(text="Edges to Turn into Beams", icon="EDGESEL")
+    edges.prop(settings, "feature_angle")
+    edges.prop(settings, "feature_reach_mm", text="Fillet Reach (mm)")
+    row = edges.row(align=True)
+    row.operator("lattice.find_feature_edges", text="Find Feature Edges")
+    row.operator("lattice.clear_preparation", text="", icon="TRASH").target = "EDGE"
+    edges.operator("lattice.pick_solid_region", text="Pick Edges").target = "EDGE"
+    edges.prop(settings, "use_edge_beams")
+    if settings.use_edge_beams:
+        edges.prop(settings, "edge_beam_diameter_mm", text="Diameter (mm)")
+    if state is not None:
+        edges.label(text=f"Purple · {state.edge_count:,} marked edges")
+
+    layout.label(text="Click to mark · Shift-click to erase")
+    layout.label(text="Press Esc to finish picking")
+
+
 class LATTICE_PT_main(bpy.types.Panel):
     bl_label = "Lattice"
     bl_idname = "LATTICE_PT_main"
@@ -335,61 +475,57 @@ class LATTICE_PT_main(bpy.types.Panel):
         layout = self.layout
         settings = context.scene.lattice_settings
         _properties(layout)
-        if context.mode == "EDIT_MESH":
-            layout.operator("lattice.mark_faces", icon="FACESEL")
-            layout.operator("lattice.clear_faces")
-            layout.operator("lattice.select_marked", text="Select Solid Faces")
+        if context.mode != "OBJECT":
+            layout.operator("object.mode_set", text="Return to Object Mode").mode = "OBJECT"
             return
-        if context.mode == "PAINT_WEIGHT":
-            layout.prop(settings, "solid_weight_threshold")
-            layout.operator("object.mode_set", text="Finish Painting").mode = "OBJECT"
-            return
-
+        layout.row(align=True).prop(settings, "workflow_step", expand=True)
         source = _source_object(context.active_object)
-        if source is None:
-            layout.label(text="Select a closed mesh solid.")
-        else:
+        if source is not None:
             layout.label(text=source.name, icon="MESH_DATA")
             if source != context.active_object:
                 layout.operator("lattice.show_source")
+        if settings.workflow_step == "PREPARE":
+            _draw_preparation(layout, context, source, settings)
+            return
+        if source is None:
+            layout.label(text="Select a closed mesh solid.")
+
         layout.prop(settings, "mapping")
-        if settings.mapping == "CONTOUR":
+        if settings.mapping in {"CONTOUR", "NORMAL_FLOW"}:
             layout.prop(settings, "depth_axis")
-        if settings.mapping == "CYLINDRICAL":
-            layout.prop(settings, "cylinder_axis")
+        if settings.mapping == "NORMAL_FLOW":
+            layout.prop(settings, "normal_alignment")
         layout.prop(settings, "cell")
         if settings.cell == "VORONOI":
             layout.prop(settings, "voronoi_seed")
         layout.prop(settings, "cell_size_mm", text="Cell Size (mm)")
         layout.separator()
 
-        row = layout.row(align=True)
-        row.prop(settings, "preview_mode", expand=True)
+        layout.row(align=True).prop(settings, "preview_mode", expand=True)
+        layout.prop(settings, "auto_preview")
         row = layout.row(align=True)
         row.operator("lattice.preview", text="Update Preview", icon="HIDE_OFF")
         state, stale = preview.preview_state(context, source)
         if state is not None:
             row.operator("lattice.clear_preview", text="", icon="X")
-            if stale:
-                layout.label(text="Settings or source changed. Update preview.", icon="INFO")
-            else:
-                summary = "  ".join(f"{axis} {value}" for axis, value in zip(state.labels, state.counts))
-                layout.label(text=f"{summary}  ·  {state.segments:,} segments")
-                low, high = state.triangle_range
-                layout.label(text=f"Estimated {low:,}–{high:,} triangles")
-                method = "sparse" if state.method == "SPARSE" else "dense"
-                layout.label(text=f"{state.voxel:.3g} mm generation voxel · {method}")
-                if not context.space_data.overlay.show_overlays:
-                    layout.label(text="Turn on viewport overlays to see the preview.", icon="INFO")
-                if state.preview_voxel is not None:
-                    layout.label(text=f"{state.preview_voxel:.3g} mm preview samples")
-                if state.solid_faces and settings.preview_solid_faces:
-                    layout.label(text=f"Orange · {state.solid_faces:,} solid faces")
-                if surface_net_enabled(settings) and settings.preview_mode != "GRID":
-                    layout.label(text="Teal beams · gold surface net")
+        notice = preview.auto_notice(context, source, settings)
+        if notice:
+            layout.label(text=notice, icon="INFO")
+        elif state is not None and stale and not settings.auto_preview:
+            layout.label(text="Settings changed. Click Update Preview.", icon="INFO")
+        elif state is not None and not stale:
+            summary = "  ".join(f"{axis} {value}" for axis, value in zip(state.labels, state.counts))
+            layout.label(text=f"{summary}  ·  {state.segments:,} segments")
+            low, high = state.triangle_range
+            layout.label(text=f"Estimated {low:,}–{high:,} triangles")
+            method = "sparse" if state.method == "SPARSE" else "dense"
+            layout.label(text=f"{state.voxel:.3g} mm generation voxel · {method}")
+            if not context.space_data.overlay.show_overlays:
+                layout.label(text="Turn on overlays to see the preview.", icon="INFO")
+            if state.edge_count and settings.preview_mode == "BEAMS":
+                layout.label(text=f"Purple · {state.edge_count:,} edge beams")
 
         layout.operator("lattice.generate", icon="MOD_BUILD")
-        layout.operator("lattice.add_breastplate", icon="ADD")
 
 
 class LATTICE_PT_grid(bpy.types.Panel):
@@ -401,17 +537,17 @@ class LATTICE_PT_grid(bpy.types.Panel):
 
     @classmethod
     def poll(cls, context):
-        return context.mode == "OBJECT"
+        return context.mode == "OBJECT" and context.scene.lattice_settings.workflow_step == "LATTICE"
 
     def draw(self, context):
         settings = context.scene.lattice_settings
         layout = self.layout
         _properties(layout)
-        labels = ("Radial", "Around Rim", "Axial") if settings.mapping == "CYLINDRICAL" else ("X", "Y", "Z")
+        labels = ("X", "Y", "Z")
         for i, label in enumerate(labels):
             layout.prop(settings, "grid_pitch_mm", index=i, text=f"{label} Pitch (mm)")
         for i, axis in enumerate("XYZ"):
-            if settings.mapping != "CONTOUR" or axis != settings.depth_axis:
+            if settings.mapping == "CARTESIAN" or axis != settings.depth_axis:
                 layout.prop(settings, "grid_offset_mm", index=i, text=f"{axis} Offset (mm)")
         if settings.mapping == "CARTESIAN":
             layout.prop(settings, "depth_axis", text="Rotation Axis")
@@ -426,7 +562,7 @@ class LATTICE_PT_beams(bpy.types.Panel):
 
     @classmethod
     def poll(cls, context):
-        return context.mode == "OBJECT"
+        return context.mode == "OBJECT" and context.scene.lattice_settings.workflow_step == "LATTICE"
 
     def draw(self, context):
         settings = context.scene.lattice_settings
@@ -442,36 +578,10 @@ class LATTICE_PT_beams(bpy.types.Panel):
             layout.prop(settings, "gradient_axis")
         if settings.thickness_mode == "WEIGHT" and source is not None:
             layout.prop_search(settings, "weight_group", source, "vertex_groups")
-        if settings.mapping == "CONTOUR" and settings.cell != "VORONOI":
+        if settings.mapping in {"CONTOUR", "NORMAL_FLOW"} and settings.cell != "VORONOI":
             layout.prop(settings, "surface_net")
             if surface_net_enabled(settings):
                 layout.prop(settings, "net_diameter_mm", text="Net Diameter (mm)")
-
-
-class LATTICE_PT_solid(bpy.types.Panel):
-    bl_label = "Solid Faces"
-    bl_parent_id = "LATTICE_PT_main"
-    bl_space_type = "VIEW_3D"
-    bl_region_type = "UI"
-    bl_options = {"DEFAULT_CLOSED"}
-
-    @classmethod
-    def poll(cls, context):
-        return context.mode == "OBJECT"
-
-    def draw(self, context):
-        settings = context.scene.lattice_settings
-        source = _source_object(context.active_object)
-        layout = self.layout
-        _properties(layout)
-        layout.prop(settings, "preserve_depth_mm", text="Depth (mm)")
-        layout.prop(settings, "preview_solid_faces")
-        if source is not None:
-            layout.prop_search(settings, "solid_weight_group", source, "vertex_groups")
-            layout.prop(settings, "solid_weight_threshold")
-            if source == context.active_object:
-                layout.operator("lattice.paint_solid_faces", icon="BRUSH_DATA")
-                layout.label(text="Use Edit Mode to mark selected faces.")
 
 
 class LATTICE_PT_mesh(bpy.types.Panel):
@@ -483,7 +593,7 @@ class LATTICE_PT_mesh(bpy.types.Panel):
 
     @classmethod
     def poll(cls, context):
-        return context.mode == "OBJECT"
+        return context.mode == "OBJECT" and context.scene.lattice_settings.workflow_step == "LATTICE"
 
     def draw(self, context):
         settings = context.scene.lattice_settings
@@ -508,20 +618,36 @@ class LATTICE_PT_mesh(bpy.types.Panel):
 _CLASSES = (
     LatticeSettings, LATTICE_OT_breastplate, LATTICE_OT_generate, LATTICE_OT_show_source,
     LATTICE_OT_mark_faces, LATTICE_OT_clear_faces, LATTICE_OT_select_marked,
-    LATTICE_OT_paint_solid_faces, LATTICE_OT_preview, LATTICE_OT_clear_preview,
-    LATTICE_PT_main, LATTICE_PT_grid, LATTICE_PT_beams, LATTICE_PT_solid, LATTICE_PT_mesh,
+    LATTICE_OT_paint_solid_faces, LATTICE_OT_pick_solid_region, LATTICE_OT_find_feature_edges,
+    LATTICE_OT_clear_preparation, LATTICE_OT_preview, LATTICE_OT_clear_preview,
+    LATTICE_PT_main, LATTICE_PT_grid, LATTICE_PT_beams, LATTICE_PT_mesh,
 )
+
+
+@persistent
+def _migrate_preview_modes(_=None):
+    if not hasattr(bpy.data, "scenes"):
+        return 0.15
+    for scene in bpy.data.scenes:
+        settings = scene.lattice_settings
+        if settings.get("preview_mode") in (2, "VOXELS"):
+            settings.preview_mode = "BEAMS"
 
 
 def register():
     for cls in _CLASSES:
         bpy.utils.register_class(cls)
     bpy.types.Scene.lattice_settings = PointerProperty(type=LatticeSettings)
+    bpy.app.timers.register(_migrate_preview_modes, first_interval=0.1)
+    bpy.app.handlers.load_post.append(_migrate_preview_modes)
     preview.register()
 
 
 def unregister():
     preview.unregister()
+    bpy.app.handlers.load_post.remove(_migrate_preview_modes)
+    if bpy.app.timers.is_registered(_migrate_preview_modes):
+        bpy.app.timers.unregister(_migrate_preview_modes)
     del bpy.types.Scene.lattice_settings
     for cls in reversed(_CLASSES):
         bpy.utils.unregister_class(cls)

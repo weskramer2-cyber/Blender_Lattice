@@ -2,34 +2,41 @@
 
 from dataclasses import dataclass, field
 from math import hypot, pi, prod
+from time import monotonic
 
 import bpy
 import gpu
 import numpy as np
 from bpy.app.handlers import persistent
 from gpu_extras.batch import batch_for_shader
-from mathutils import Vector
 
 from .engine import guide_paths, prepare_lattice
+from .feature_edges import marked_edge_vertices
 from .native_volume import supports_sparse_volume
-from .volume import _MAX_SAMPLES, _MAX_TRIANGLES, preview_voxels
+from .solid_faces import preserved_face_indices
+from .volume import _MAX_SAMPLES, _MAX_TRIANGLES
 
 
 _SETTINGS = (
-    "cell", "cell_size_mm", "mapping", "depth_axis", "cylinder_axis", "grid_spin", "voronoi_seed",
+    "cell", "cell_size_mm", "mapping", "depth_axis", "normal_alignment", "grid_spin", "voronoi_seed",
     "thickness_mode", "diameter_mm", "end_diameter_mm", "gradient_axis", "weight_group",
     "surface_net", "net_diameter_mm", "solid_weight_group", "solid_weight_threshold",
     "preserve_depth_mm", "voxel_size_mm", "mesh_method", "mesh_adaptivity",
-    "preview_mode", "preview_solid_faces",
+    "preview_mode", "preview_solid_faces", "use_edge_beams", "edge_beam_diameter_mm",
 )
 _TINTS = {
     "grid": (0.32, 0.71, 1.0, 0.62),
     "beams": (0.11, 0.94, 0.80, 0.79),
     "net": (0.93, 0.84, 0.37, 0.88),
     "solid": (1.0, 0.47, 0.16, 0.55),
-    "voxels": (0.19, 0.94, 0.84, 0.8),
+    "edges": (0.84, 0.48, 1.0, 0.94),
 }
 _PREVIEW = None
+_PREPARATION = None
+_LAST_REQUEST = None
+_DUE = 0.0
+_CHANGE_SERIAL = 0
+_NOTICE = None
 _HANDLE = None
 _CLIP_EPS = 1e-4
 
@@ -45,12 +52,22 @@ class Preview:
     voxel: float
     segments: int
     solid_faces: int
+    edge_count: int
     triangle_range: tuple
     method: str
     geometries: dict
-    preview_voxel: float | None = None
-    sampled: bool = False
     dirty: bool = False
+    batches: dict = field(default_factory=dict)
+
+
+@dataclass
+class Preparation:
+    scene_id: int
+    source_id: int
+    mesh_id: int
+    solid_faces: int
+    edge_count: int
+    geometries: dict
     batches: dict = field(default_factory=dict)
 
 
@@ -69,18 +86,50 @@ def _redraw(context):
                 area.tag_redraw()
 
 
-def invalidate():
+def invalidate(context=None):
+    global _CHANGE_SERIAL
+    _CHANGE_SERIAL += 1
     if _PREVIEW is not None:
         _PREVIEW.dirty = True
+    if context is not None:
+        _redraw(context)
+
+
+def _same_source(state, context, source):
+    return source is not None and state is not None and (
+        state.scene_id == context.scene.as_pointer() and state.source_id == source.as_pointer()
+    )
 
 
 def preview_state(context, source):
     state = _PREVIEW
-    if source is not None and state is not None and (
-        state.scene_id == context.scene.as_pointer() and state.source_id == source.as_pointer()
-    ):
+    if _same_source(state, context, source):
         return state, state.dirty or state.signature != _signature(context.scene.lattice_settings)
     return None, False
+
+
+def preparation_state(context, source):
+    return _PREPARATION if _same_source(_PREPARATION, context, source) else None
+
+
+def _source(active):
+    if active is None or active.type != "MESH":
+        return None
+    linked = active.get("lattice_source_object")
+    return linked if isinstance(linked, bpy.types.Object) else active
+
+
+def _request_key(context, source, settings):
+    base = (context.scene.as_pointer(), source.as_pointer(), settings.workflow_step, _CHANGE_SERIAL)
+    if settings.workflow_step == "PREPARE":
+        return (*base, settings.solid_weight_group, settings.solid_weight_threshold)
+    return (*base, settings.auto_preview, *_signature(settings))
+
+
+def auto_notice(context, source, settings):
+    if source is not None and _LAST_REQUEST == _request_key(context, source, settings):
+        return _NOTICE
+    return None
 
 
 def _stock_inside(stock, point):
@@ -137,16 +186,16 @@ def _estimate(plan, settings):
     return (int(surface_samples * low + solid), int(surface_samples * high + solid)), method
 
 
-def update_preview(context, source, settings):
+def update_preview(context, source, settings, automatic=False):
     """Compute a transient preview without creating scene objects or baking a mesh."""
-    global _PREVIEW, _HANDLE
+    global _PREVIEW, _LAST_REQUEST, _DUE, _NOTICE
 
     hidden = source.hide_get()
     try:
         if hidden:
             source.hide_set(False)
             context.view_layer.update()
-        plan = prepare_lattice(context, source, settings)
+        plan = prepare_lattice(context, source, settings, automatic=automatic)
     finally:
         if hidden:
             source.hide_set(True)
@@ -155,25 +204,23 @@ def update_preview(context, source, settings):
     stock = plan.stock
     mode = settings.preview_mode
     geometries = {}
-    preview_voxel = None
-    sampled = False
     if mode == "GRID":
         geometries["grid"] = _world_array(
-            [p for a, b, _ in guide_paths(plan.grid, settings, plan.voxel) for p in (a, b)],
+            [p for a, b, _ in guide_paths(plan.grid, settings) for p in (a, b)],
             stock.to_world,
         )
     else:
         net_ids = set(plan.net_segments)
-        lines = {"beams": [], "net": []}
+        lines = {"beams": [], "net": [], "edges": []}
         for i, (a, b, _, _) in enumerate(plan.beams):
-            for line in _clip_line(stock, a, b):
-                lines["net" if i in net_ids else "beams"].extend(line)
+            if i >= plan.feature_start:
+                lines["edges"].extend((a, b))
+            else:
+                kind = "net" if i in net_ids else "beams"
+                for line in _clip_line(stock, a, b):
+                    lines[kind].extend(line)
         for kind, positions in lines.items():
             geometries[kind] = _world_array(positions, stock.to_world)
-        if mode == "VOXELS":
-            points, preview_voxel, sampled = preview_voxels(plan.beams, plan.voxel)
-            visible = [point for point in points if _stock_inside(stock, Vector(point))]
-            geometries["voxels"] = _world_array(visible, stock.to_world)
 
     if settings.preview_solid_faces and settings.preserve_depth_mm > 0:
         faces = []
@@ -188,70 +235,154 @@ def update_preview(context, source, settings):
         scene_id=context.scene.as_pointer(), source_id=source.as_pointer(), mesh_id=source.data.as_pointer(),
         signature=_signature(settings), counts=plan.grid.counts, labels=plan.grid.labels, voxel=plan.voxel,
         segments=len(plan.beams), solid_faces=len(stock.preserved) if settings.preserve_depth_mm > 0 else 0,
-        triangle_range=triangles, method=method, geometries=geometries, preview_voxel=preview_voxel,
-        sampled=sampled,
+        edge_count=len(plan.beams) - plan.feature_start,
+        triangle_range=triangles, method=method, geometries=geometries,
     )
-    if _HANDLE is None and not bpy.app.background:
-        _HANDLE = bpy.types.SpaceView3D.draw_handler_add(_draw, (), "WINDOW", "POST_VIEW")
+    _LAST_REQUEST = _request_key(context, source, settings)
+    _DUE = 0.0
+    _NOTICE = None
+    _ensure_draw_handler()
     _redraw(context)
     return _PREVIEW
 
 
 def clear_preview(context):
-    global _PREVIEW
+    global _PREVIEW, _LAST_REQUEST, _DUE, _NOTICE
     _PREVIEW = None
+    source = _source(context.active_object)
+    if source is not None:
+        _LAST_REQUEST = _request_key(context, source, context.scene.lattice_settings)
+    _DUE = 0.0
+    _NOTICE = None
     _redraw(context)
+
+
+def update_preparation(context, source, settings):
+    """Draw persisted face and edge marks without planning a lattice."""
+    global _PREPARATION
+    mesh = source.data
+    preserved = preserved_face_indices(mesh, source, settings.solid_weight_group,
+                                       settings.solid_weight_threshold)
+    edge_ids = marked_edge_vertices(mesh)
+    mesh.calc_loop_triangles()
+    vertices = mesh.vertices
+    mm_scale = 0.001 / context.scene.unit_settings.scale_length
+    world = source.matrix_world
+    points = []
+    for triangle in mesh.loop_triangles if preserved else ():
+        if triangle.polygon_index in preserved:
+            a, b, c = (world @ vertices[i].co for i in triangle.vertices)
+            normal = (b - a).cross(c - a).normalized()
+            points.extend(v + normal * (0.08 * mm_scale) for v in (a, b, c))
+    edges = [world @ vertices[i].co for pair in edge_ids for i in pair]
+    _PREPARATION = Preparation(
+        context.scene.as_pointer(), source.as_pointer(), mesh.as_pointer(), len(preserved),
+        len(edge_ids), {"solid": np.asarray(points, dtype=np.float32).reshape(-1, 3),
+                        "edges": np.asarray(edges, dtype=np.float32).reshape(-1, 3)},
+    )
+    _ensure_draw_handler()
+    _redraw(context)
+    return _PREPARATION
+
+
+def _ensure_draw_handler():
+    global _HANDLE
+    if _HANDLE is None and not bpy.app.background:
+        _HANDLE = bpy.types.SpaceView3D.draw_handler_add(_draw, (), "WINDOW", "POST_VIEW")
 
 
 def _draw():
     context = bpy.context
-    source = context.active_object
-    if source is not None:
-        linked = source.get("lattice_source_object")
-        if isinstance(linked, bpy.types.Object):
-            source = linked
-    state, stale = preview_state(context, source)
-    if state is None or stale or not context.space_data.overlay.show_overlays:
+    source = _source(context.active_object)
+    if source is None or not context.space_data.overlay.show_overlays:
         return
+    preparing = context.scene.lattice_settings.workflow_step == "PREPARE"
+    if preparing:
+        state = preparation_state(context, source)
+    else:
+        state, stale = preview_state(context, source)
+        if stale:
+            return
+    if state is None:
+        return
+
     blend = gpu.state.blend_get()
     depth = gpu.state.depth_test_get()
     try:
         gpu.state.blend_set("ALPHA")
-        gpu.state.depth_test_set("NONE")
-        for kind in ("solid", "grid", "beams", "net", "voxels"):
+        for kind in ("solid", "grid", "beams", "net", "edges"):
             coords = state.geometries.get(kind)
             if coords is None or not len(coords):
                 continue
-            mode = "TRIS" if kind == "solid" else "POINTS" if kind == "voxels" else "LINES"
+            gpu.state.depth_test_set("LESS_EQUAL" if preparing and kind == "solid" else "NONE")
+            mode = "TRIS" if kind == "solid" else "LINES"
             if kind not in state.batches:
-                name = {"TRIS": "UNIFORM_COLOR", "POINTS": "POINT_UNIFORM_COLOR",
-                        "LINES": "POLYLINE_UNIFORM_COLOR"}[mode]
+                name = "UNIFORM_COLOR" if mode == "TRIS" else "POLYLINE_UNIFORM_COLOR"
                 shader = gpu.shader.from_builtin(name)
                 state.batches[kind] = (shader, batch_for_shader(shader, mode, {"pos": coords}))
             shader, batch = state.batches[kind]
             shader.bind()
-            color = _TINTS[kind]
             if mode == "LINES":
                 shader.uniform_float("viewportSize", gpu.state.viewport_get()[2:])
-                shader.uniform_float("lineWidth", 1.25)
-                if state.preview_voxel is not None:
-                    color = (*color[:3], 0.25)
-            elif mode == "POINTS":
-                shader.uniform_float("size", 3.5)
-            shader.uniform_float("color", color)
+                shader.uniform_float("lineWidth", 2.0 if kind == "edges" else 1.25)
+            shader.uniform_float("color", _TINTS[kind])
             batch.draw(shader)
     finally:
         gpu.state.depth_test_set(depth)
         gpu.state.blend_set(blend)
 
 
+def _lattice_view(window):
+    for area in window.screen.areas:
+        if area.type == "VIEW_3D" and area.spaces.active.show_region_ui:
+            sidebar = next((r for r in area.regions if r.type == "UI"), None)
+            if sidebar is not None and sidebar.active_panel_category == "Lattice":
+                return area
+    return None
+
+
+def _preview_tick():
+    """Coalesce settings changes before rebuilding in the Blender main thread."""
+    global _LAST_REQUEST, _DUE, _NOTICE
+    context = bpy.context
+    for window in context.window_manager.windows:
+        area = _lattice_view(window)
+        if area is None:
+            continue
+        with context.temp_override(window=window, area=area):
+            source = _source(context.active_object)
+            if source is None or context.mode != "OBJECT":
+                continue
+            settings = context.scene.lattice_settings
+            request = _request_key(context, source, settings)
+            now = monotonic()
+            if request != _LAST_REQUEST:
+                _LAST_REQUEST, _DUE, _NOTICE = request, now + 0.30, None
+                area.tag_redraw()
+            elif _DUE and now >= _DUE:
+                _DUE = 0.0
+                try:
+                    if settings.workflow_step == "PREPARE":
+                        update_preparation(context, source, settings)
+                    elif settings.auto_preview:
+                        update_preview(context, source, settings, automatic=True)
+                except (ValueError, RuntimeError) as exc:
+                    _LAST_REQUEST = _request_key(context, source, settings)
+                    _NOTICE = str(exc)
+                area.tag_redraw()
+        break
+    return 0.22
+
+
 @persistent
 def _source_updated(scene, depsgraph):
-    state = _PREVIEW
-    if state is not None and scene.as_pointer() == state.scene_id:
+    states = [state for state in (_PREVIEW, _PREPARATION)
+              if state is not None and state.scene_id == scene.as_pointer()]
+    if states:
+        identifiers = {identifier for state in states for identifier in (state.source_id, state.mesh_id)}
         for update in depsgraph.updates:
             if (update.is_updated_transform or update.is_updated_geometry) and (
-                update.id.original.as_pointer() in {state.source_id, state.mesh_id}
+                update.id.original.as_pointer() in identifiers
             ):
                 invalidate()
                 break
@@ -259,8 +390,9 @@ def _source_updated(scene, depsgraph):
 
 @persistent
 def _reset(_):
-    global _PREVIEW
-    _PREVIEW = None
+    global _PREVIEW, _PREPARATION, _LAST_REQUEST, _DUE, _NOTICE
+    _PREVIEW = _PREPARATION = _LAST_REQUEST = _NOTICE = None
+    _DUE = 0.0
 
 
 def register():
@@ -268,10 +400,14 @@ def register():
     bpy.app.handlers.load_post.append(_reset)
     bpy.app.handlers.undo_post.append(_reset)
     bpy.app.handlers.redo_post.append(_reset)
+    if not bpy.app.background:
+        bpy.app.timers.register(_preview_tick, first_interval=0.3, persistent=True)
 
 
 def unregister():
     global _HANDLE
+    if bpy.app.timers.is_registered(_preview_tick):
+        bpy.app.timers.unregister(_preview_tick)
     if _HANDLE is not None:
         bpy.types.SpaceView3D.draw_handler_remove(_HANDLE, "WINDOW")
         _HANDLE = None
