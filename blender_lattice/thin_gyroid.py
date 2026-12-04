@@ -5,7 +5,10 @@ from math import ceil, prod, sqrt
 import numpy as np
 
 from .gyroid import _MAX_FIELD_SAMPLES, _MAX_FIELD_TRIANGLES, _trig
-from .volume import VolumeBudgetError, _extract_surface
+from .volume import VolumeBudgetError, _extract_surface, _mixed_cubes
+
+
+_TILE_WIDTH = 1
 
 
 def _center_mesh(gyroid, spacing):
@@ -29,34 +32,52 @@ def _center_mesh(gyroid, spacing):
     # Avoid degenerate triangles when a grid sample is too close to zero.
     epsilon = 0.001
     field = np.copysign(np.maximum(np.abs(field), epsilon), field)
-    vertices, faces = _extract_surface(field, origin, spacing, max_triangles=_MAX_FIELD_TRIANGLES)
-    supported = _support_mask(gyroid, vertices, origin, spacing, dimensions)
+    floor, ceiling = _support_envelope(gyroid, origin, spacing, dimensions)
+    cubes = _supported_cubes(field, floor, ceiling)
+    vertices, faces = _extract_surface(
+        field, origin, spacing, max_triangles=_MAX_FIELD_TRIANGLES, cubes=cubes,
+    )
+    scaled = (vertices - origin) / spacing
+    plane = tuple(np.clip(np.floor(scaled[:, axis] / _TILE_WIDTH).astype(int), 0, count - 1)
+                  for axis, count in zip((0, 2), floor.shape))
+    supported = (scaled[:, 1] >= floor[plane]) & (scaled[:, 1] <= ceiling[plane])
     return _cut_middle(vertices, faces, supported)
 
 
-def _support_mask(gyroid, vertices, origin, spacing, dimensions):
+def _support_envelope(gyroid, origin, spacing, dimensions):
     # Project triangle bounds onto XZ tiles, enclosing every stock span on Y.
-    # The halo exceeds a tetrahedron's diagonal plus the wall offset, so when
-    # an edge changes support, its cap remains outside the final solid trim.
-    tile_width = 4.0
-    tile_shape = tuple(ceil(dimensions[axis] / tile_width) for axis in (0, 2))
+    # A cap on the line between two cut midpoints lies within sqrt(7)/4 of
+    # the triangle's longest side from an excluded vertex. The cube's
+    # diagonal is sqrt(3), so include sqrt(21)/4 plus the wall offset.
+    tile_shape = tuple(ceil(dimensions[axis] / _TILE_WIDTH) for axis in (0, 2))
     floor = np.full(tile_shape, np.inf)
     ceiling = np.full(tile_shape, -np.inf)
-    halo = sqrt(3.0) + 0.5 * gyroid.wall / spacing + 0.1
+    halo = sqrt(21.0) / 4.0 + 0.5 * gyroid.wall / spacing + 0.1
     stock = gyroid.stock
     triangles = (np.asarray(stock.vertices)[np.asarray(stock.triangles)] - origin) / spacing
     low = triangles.min(axis=1) - halo
     high = triangles.max(axis=1) + halo
-    starts = np.maximum(np.floor(low[:, (0, 2)] / tile_width).astype(int), 0)
-    stops = np.minimum(np.floor(high[:, (0, 2)] / tile_width).astype(int) + 1, tile_shape)
+    starts = np.maximum(np.floor(low[:, (0, 2)] / _TILE_WIDTH).astype(int), 0)
+    stops = np.minimum(np.floor(high[:, (0, 2)] / _TILE_WIDTH).astype(int) + 1, tile_shape)
     for start, stop, bottom, top in zip(starts, stops, low[:, 1], high[:, 1]):
         footprint = tuple(slice(a, b) for a, b in zip(start, stop))
         np.minimum(floor[footprint], bottom, out=floor[footprint])
         np.maximum(ceiling[footprint], top, out=ceiling[footprint])
-    scaled = (vertices - origin) / spacing
-    plane = tuple(np.clip(np.floor(scaled[:, axis] / tile_width).astype(int), 0, count - 1)
-                  for axis, count in zip((0, 2), tile_shape))
-    return (scaled[:, 1] >= floor[plane]) & (scaled[:, 1] <= ceiling[plane])
+    return floor, ceiling
+
+
+def _supported_cubes(field, floor, ceiling):
+    # A unit cube can straddle an XZ tile boundary. Keep it if its Y extent
+    # touches the envelope of any tile containing part of the cube.
+    cubes = _mixed_cubes(field)
+    x, y, z = np.unravel_index(cubes, field.shape)
+    keep = np.zeros(len(cubes), dtype=bool)
+    for dx in (0, 1):
+        tx = (x + dx) // _TILE_WIDTH
+        for dz in (0, 1):
+            tz = (z + dz) // _TILE_WIDTH
+            keep |= (y <= ceiling[tx, tz]) & (y + 1 >= floor[tx, tz])
+    return cubes[keep]
 
 
 def _cut_middle(vertices, faces, inside):
@@ -107,9 +128,11 @@ def mesh_thin_gyroid(gyroid):
     vertices, middle = _center_mesh(gyroid, gyroid.voxel)
     if len(middle) > _MAX_FIELD_TRIANGLES // 2:
         raise VolumeBudgetError("The gyroid wall exceeds the triangle budget. Increase the sampling step or period.")
-    delta = _offsets(gyroid, vertices)
     count = len(vertices)
     start, end = _boundary_edges(middle, count)
+    if 2 * (len(middle) + len(start)) > _MAX_FIELD_TRIANGLES:
+        raise VolumeBudgetError("The capped gyroid wall exceeds the triangle budget. Increase the sampling step or period.")
+    delta = _offsets(gyroid, vertices)
     faces = np.concatenate((
         middle,
         middle[:, ::-1] + count,

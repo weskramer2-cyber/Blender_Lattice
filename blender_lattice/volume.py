@@ -131,8 +131,10 @@ def _triangle_keys(field, voxels, max_triangles):
     return np.concatenate(chunks) if chunks else np.empty((0, 3), dtype=np.int64)
 
 
-def _extract_surface(field, origin, voxel, max_triangles=_MAX_TRIANGLES):
-    triangles = _triangle_keys(field, _mixed_cubes(field), max_triangles)
+def _extract_surface(field, origin, voxel, max_triangles=_MAX_TRIANGLES, *, cubes=None):
+    if cubes is None:
+        cubes = _mixed_cubes(field)
+    triangles = _triangle_keys(field, cubes, max_triangles)
     if not triangles.size:
         raise ValueError("The raster contains no beam surfaces. Decrease voxel size or increase beam diameter.")
 

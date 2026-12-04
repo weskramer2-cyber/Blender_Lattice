@@ -1,6 +1,6 @@
 """Map unit cells, build the beam volume, and trim it to the source stock."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import product
 from math import ceil, hypot, prod
 from statistics import median
@@ -559,6 +559,34 @@ def _beams_near_stock(stock, beams, direction, voxel):
             yield beam
 
 
+def _gyroid_geometry(gyroid, beams):
+    if not gyroid.thin_wall:
+        vertices, faces = mesh_gyroid(gyroid, edge_beams=beams)
+        return vertices, faces, gyroid.voxel
+
+    steps = (gyroid.voxel,)
+    if gyroid.automatic_sampling:
+        # Trade some surface detail for fewer triangles while keeping at least
+        # six samples per period and applying exactly the same wall offset.
+        steps += tuple(gyroid.period / samples for samples in (7.25, 6.67, 6.0))
+    for step in steps:
+        try:
+            vertices, faces = mesh_thin_gyroid(replace(gyroid, voxel=step))
+        except VolumeBudgetError:
+            continue
+        return vertices, faces, step
+
+    if gyroid.automatic_sampling:
+        raise VolumeBudgetError(
+            "The gyroid exceeds the mesh budget at automatic sampling. "
+            "Increase Period or set a larger Sampling Step in Mesh Output."
+        )
+    raise VolumeBudgetError(
+        f"The gyroid exceeds the mesh budget at {gyroid.voxel:.3g} mm. "
+        "Increase Sampling Step or set it to 0 for automatic sampling."
+    )
+
+
 def build_lattice(context, source, settings):
     """Return a new, baked mesh without altering the source's geometry."""
 
@@ -583,10 +611,7 @@ def build_lattice(context, source, settings):
     try:
         thin_wall = plan.gyroid is not None and plan.gyroid.thin_wall
         if plan.gyroid is not None:
-            if thin_wall:
-                vertices, faces = mesh_thin_gyroid(plan.gyroid)
-            else:
-                vertices, faces = mesh_gyroid(plan.gyroid, edge_beams=plan.beams)
+            vertices, faces, voxel = _gyroid_geometry(plan.gyroid, plan.beams)
             volume_mesh, method = _beam_mesh(vertices, faces), "IMPLICIT"
         else:
             beams = plan.beams

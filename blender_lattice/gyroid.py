@@ -26,6 +26,7 @@ class GyroidPlan:
     counts: tuple
     triangle_range: tuple
     thin_wall: bool
+    automatic_sampling: bool
 
 
 def prepare_gyroid(stock, settings):
@@ -44,7 +45,10 @@ def prepare_gyroid(stock, settings):
     surface_samples = 6.0 * stock_volume / (period * voxel ** 2)
     low, high = (4.0, 11.0) if thin_wall else (3.0, 8.0)
     triangle_range = int(low * surface_samples), int(high * surface_samples)
-    return GyroidPlan(stock, period, wall, voxel, counts, triangle_range, thin_wall)
+    return GyroidPlan(
+        stock, period, wall, voxel, counts, triangle_range, thin_wall,
+        automatic_sampling=settings.voxel_size_mm == 0.0,
+    )
 
 
 def _trig(gyroid, coordinates):

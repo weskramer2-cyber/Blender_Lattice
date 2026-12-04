@@ -4,9 +4,11 @@ Run with blender -b --factory-startup --python-exit-code 1 --python tests/test_t
 Pass -- <repo> <marked-stock.blend> to repeat the bake on a copied breastplate.
 """
 
+from dataclasses import replace
 from pathlib import Path
 import sys
 from time import perf_counter
+from unittest.mock import patch
 
 import bmesh
 import bpy
@@ -20,10 +22,12 @@ sys.path.insert(0, str(repo))
 sys.dont_write_bytecode = True
 
 import blender_lattice
+from blender_lattice import engine
 from blender_lattice.engine import Stock
 from blender_lattice.feature_edges import FEATURE_ATTRIBUTE, set_edge_marks
 from blender_lattice.preview import preview_state
 from blender_lattice.solid_faces import PRESERVE_ATTRIBUTE
+from blender_lattice.volume import VolumeBudgetError
 
 
 HALF_SIZE = (0.028, 0.021, 0.018)
@@ -136,8 +140,30 @@ def first_hits(source, output, origins, direction):
     )
 
 
+def check_budget_retry(context, source, settings):
+    plan = engine.prepare_lattice(context, source, settings).gyroid
+    failure = VolumeBudgetError("Simulated intermediate triangle budget")
+    with patch.object(engine, "mesh_thin_gyroid", side_effect=[failure, (None, None)]) as mesh:
+        _, _, used = engine._gyroid_geometry(plan, ())
+        assert used > plan.voxel
+        first, retry = (call.args[0] for call in mesh.call_args_list)
+        assert retry.voxel == used and retry.wall == first.wall and retry.period == first.period
+
+    explicit = replace(plan, automatic_sampling=False)
+    with patch.object(engine, "mesh_thin_gyroid", side_effect=failure) as mesh:
+        try:
+            engine._gyroid_geometry(explicit, ())
+        except VolumeBudgetError as error:
+            assert "Sampling Step" in str(error)
+        else:
+            raise AssertionError("An explicitly requested step must stay fixed")
+        mesh.assert_called_once_with(explicit)
+    print("PASS automatic sampling retries the budget without altering period or wall", flush=True)
+
+
 def check_fixture(context, settings):
     source = create_stock(context)
+    check_budget_retry(context, source, settings)
     settings.preserve_depth_mm = 0.0
     settings.use_edge_beams = False
 
@@ -212,7 +238,10 @@ def check_breastplate(context, settings, path):
         assert surface is not None and (point - surface).dot(normal) < 0.10, (
             f"Gyroid mesh protruded from the breastplate near {tuple(point)}"
         )
-    print(f"PASS marked breastplate with 20 mm period and 1.2 mm wall: "
+    used = output["lattice_voxel_mm"]
+    assert settings.tpms_period_mm / 8 <= used <= settings.tpms_period_mm / 6
+    print(f"PASS marked breastplate at {settings.tpms_period_mm:g} mm period and "
+          f"{settings.tpms_wall_mm:.3g} mm wall, sampled at {used:.3g} mm with "
           f"{len(output.data.polygons):,} closed faces in {elapsed:.2f}s", flush=True)
 
 
@@ -228,6 +257,7 @@ def main():
     settings.preview_mode = "GRID"
     check_fixture(context, settings)
     if len(args) > 1:
+        settings.tpms_period_mm = 15.0
         check_breastplate(context, settings, Path(args[1]))
 
 

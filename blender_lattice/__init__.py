@@ -276,7 +276,9 @@ class LATTICE_OT_generate(bpy.types.Operator):
         preview.clear_preview(context)
         requested = context.scene.lattice_settings.voxel_size_mm
         applied = result["lattice_voxel_mm"]
-        if requested > applied + 1e-6:
+        if result["lattice_cell"] == "GYROID":
+            self.report({"INFO"}, f"Gyroid generated at {applied:.3g} mm sampling.")
+        elif requested > applied + 1e-6:
             self.report({"INFO"}, f"Used {applied:.3g} mm voxels to resolve the thinnest beam.")
         return {"FINISHED"}
 
@@ -594,10 +596,12 @@ class LATTICE_PT_main(bpy.types.Panel):
                 summary = "  ".join(f"{axis} {value}" for axis, value in zip(state.labels, state.counts))
                 layout.label(text=f"{summary}  ·  {state.segments:,} segments")
             low, high = state.triangle_range
-            layout.label(text=f"Estimated {low:,}–{high:,} triangles")
             if settings.cell == "GYROID":
-                layout.label(text=f"{state.voxel:.3g} mm gyroid sampling step")
+                layout.label(text=f"Final estimate · {low:,}–{high:,} triangles")
+                label = "Automatic starts at" if settings.voxel_size_mm == 0.0 else "Sampling step"
+                layout.label(text=f"{label} {state.voxel:.3g} mm")
             else:
+                layout.label(text=f"Estimated {low:,}–{high:,} triangles")
                 layout.label(text=f"{state.voxel:.3g} mm generation voxel · {state.method.lower()}")
             if not context.space_data.overlay.show_overlays:
                 layout.label(text="Turn on overlays to see the preview.", icon="INFO")
