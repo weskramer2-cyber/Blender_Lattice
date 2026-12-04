@@ -30,7 +30,7 @@ Under **Beams and Surface Net**, turn on **Surface Net** to add front and back c
 
 **Voronoi** uses the seed and **Site Spacing** to place irregular sites in the stock's bounding box, then trims the beam network to the solid. Its optional surface net connects nearby beam ends that reach the visible front and back surfaces along **Net Depth Axis**. It drapes those connections on the surface and leaves openings clear.
 
-**Gyroid (TPMS)** uses a continuous implicit sheet. **Period** controls the distance over which the pattern repeats. **Wall Thickness** controls the approximate full sheet thickness. The preview shows sections through the sheet. Generation clips the sheet to the solid and includes marked solid faces and edge beams when enabled.
+**Gyroid (TPMS)** uses a continuous implicit sheet. **Period** controls the distance over which the pattern repeats. **Wall Thickness** controls the approximate full sheet thickness. The shaded preview shows the sheet shape and openings in 3D. The bake applies the selected thickness. For thin walls, the generator samples the center surface and offsets it on both sides, with **Sampling Step** controlling mesh detail separately from wall thickness. Generation clips the sheet to the solid and includes marked solid faces and edge beams when enabled.
 
 Set the net thickness with **Net Diameter**. The **Beams** preview uses gold for the net, teal for the main beam centerlines, and purple for marked edge beams.
 

@@ -12,12 +12,9 @@ from .volume import VolumeBudgetError, _extract_surface, _rasterize
 _MAX_FIELD_SAMPLES = 30_000_000
 _MAX_FIELD_TRIANGLES = 5_500_000
 _TILE_SAMPLES = 4
-_PREVIEW_SLICES = (0.25, 0.50, 0.75)
-_PREVIEW_SIDE = 168
-_CORNERS_2D = ((0, 0), (1, 0), (1, 1), (0, 1))
-_EDGES_2D = tuple(zip(_CORNERS_2D, _CORNERS_2D[1:] + _CORNERS_2D[:1]))
+_THIN_WALL_FRACTION = 0.12
 _PHASE = (0.173, 0.113, 0.237)
-_CLIP_EPS = 0.0001
+
 
 
 @dataclass
@@ -28,13 +25,16 @@ class GyroidPlan:
     voxel: float
     counts: tuple
     triangle_range: tuple
+    thin_wall: bool
 
 
 def prepare_gyroid(stock, settings):
     """Plan a sheet gyroid independently of beam layout and grid settings."""
     period = settings.tpms_period_mm
     wall = settings.tpms_wall_mm
-    voxel = settings.voxel_size_mm or min(wall / 2.4, period / 12.0)
+    thin_wall = wall <= _THIN_WALL_FRACTION * period
+    auto_step = period / 8.0 if thin_wall else min(wall / 2.4, period / 12.0)
+    voxel = settings.voxel_size_mm or auto_step
     counts = tuple(max(1, ceil(span / period)) for span in stock.size)
     triangles = np.asarray(stock.vertices, dtype=np.float64)[np.asarray(stock.triangles)]
     triangles -= np.asarray(stock.low, dtype=np.float64)
@@ -42,8 +42,9 @@ def prepare_gyroid(stock, settings):
     stock_volume = abs(np.einsum("ij,ij->i", a, np.cross(b, c)).sum()) / 6.0
     # Estimate both gyroid sheets inside the part, excluding the meshing halo.
     surface_samples = 6.0 * stock_volume / (period * voxel ** 2)
-    triangle_range = int(3.0 * surface_samples), int(8.0 * surface_samples)
-    return GyroidPlan(stock, period, wall, voxel, counts, triangle_range)
+    low, high = (4.0, 11.0) if thin_wall else (3.0, 8.0)
+    triangle_range = int(low * surface_samples), int(high * surface_samples)
+    return GyroidPlan(stock, period, wall, voxel, counts, triangle_range, thin_wall)
 
 
 def _trig(gyroid, coordinates):
@@ -112,14 +113,14 @@ def mesh_gyroid(gyroid, edge_beams=()):
     """Extract a closed wall mesh extending past the stock for exact trimming."""
     voxel = gyroid.voxel
     if voxel > min(gyroid.wall, gyroid.period / 8.0):
-        raise ValueError("The gyroid wall is too thin for this voxel size. Decrease Voxel Size or increase Wall Thickness.")
+        raise ValueError("The gyroid wall is too thin for this voxel size. Decrease Sampling Step or increase Wall Thickness.")
     origin = (np.floor(np.asarray(gyroid.stock.low, dtype=np.float64) / voxel) - 3.0) * voxel
     upper = np.asarray(gyroid.stock.high, dtype=np.float64) + 3.0 * voxel
     extent = tuple(int(ceil((b - a) / voxel)) + 1 for a, b in zip(origin, upper))
     if prod(extent) > _MAX_FIELD_SAMPLES:
         raise VolumeBudgetError(
             f"The gyroid field exceeds {_MAX_FIELD_SAMPLES:,} samples. "
-            "Increase Voxel Size or Wall Thickness."
+            "Increase Sampling Step or Wall Thickness."
         )
 
     field = np.full(extent, 2.0 * voxel, dtype=np.float32)
@@ -140,83 +141,5 @@ def mesh_gyroid(gyroid, edge_beams=()):
     field[(field >= 0) & (field < epsilon)] = epsilon
     field[(field < 0) & (field > -epsilon)] = -epsilon
     if not (field < 0).any():
-        raise ValueError("The gyroid wall is too thin to mesh. Decrease Voxel Size or increase Wall Thickness.")
+        raise ValueError("The gyroid wall is too thin to mesh. Decrease Sampling Step or increase Wall Thickness.")
     return _extract_surface(field, origin, voxel, max_triangles=_MAX_FIELD_TRIANGLES)
-
-
-def _section_cases(field):
-    signs = field < 0.0
-    regions = tuple((slice(a, -1 if not a else None), slice(b, -1 if not b else None))
-                    for a, b in _CORNERS_2D)
-    first = signs[regions[0]]
-    mixed = np.logical_or.reduce(tuple(first != signs[region] for region in regions[1:]))
-    for row, column in zip(*np.nonzero(mixed)):
-        yield int(row), int(column)
-
-
-def _section_lines(gyroid, axis, offset):
-    stock = gyroid.stock
-    u, v = (other for other in range(3) if other != axis)
-    step = max(min(gyroid.period / 24.0, gyroid.wall * 0.5), max(stock.size) / _PREVIEW_SIDE)
-    coordinates = [np.array([offset], dtype=np.float32) for _ in range(3)]
-    for other in (u, v):
-        coordinates[other] = np.linspace(stock.low[other], stock.high[other],
-                                         ceil(stock.size[other] / step) + 1, dtype=np.float32)
-    terms = []
-    for index, (sine, cosine) in enumerate(_trig(gyroid, coordinates)):
-        terms.append((sine[:, None], cosine[:, None]) if index == u else
-                     (sine[None, :], cosine[None, :]))
-    field = _wall_distance(gyroid, terms)
-    for row, column in _section_cases(field):
-        crossings = []
-        for (i, j), (k, l) in _EDGES_2D:
-            a, b = field[row + i, column + j], field[row + k, column + l]
-            if (a < 0.0) == (b < 0.0):
-                continue
-            fraction = float(a / (a - b))
-            point = [offset, offset, offset]
-            point[u] = coordinates[u][row + i] + fraction * (coordinates[u][row + k] - coordinates[u][row + i])
-            point[v] = coordinates[v][column + j] + fraction * (coordinates[v][column + l] - coordinates[v][column + j])
-            crossings.append(Vector(point))
-        if len(crossings) == 4 and (field[row, column] < 0.0) != (
-            field[row:row + 2, column:column + 2].sum() < 0.0
-        ):
-            crossings = crossings[1:] + crossings[:1]
-        yield from zip(crossings[::2], crossings[1::2])
-
-
-def _clip_preview_line(stock, a, b):
-    delta = b - a
-    length = delta.length
-    if length <= _CLIP_EPS:
-        return
-    direction = delta / length
-    cuts = [0.0]
-    offset = _CLIP_EPS
-    while offset < length:
-        hit, _, _, distance = stock.tree.ray_cast(a + offset * direction, direction, length - offset)
-        if hit is None:
-            break
-        cuts.append(offset + distance)
-        offset += distance + _CLIP_EPS
-    cuts.append(length)
-    for lo, hi in zip(cuts, cuts[1:]):
-        if hi - lo <= _CLIP_EPS:
-            continue
-        center = a + 0.5 * (lo + hi) * direction
-        surface, normal, _, _ = stock.tree.find_nearest(center)
-        if surface is not None and (center - surface).dot(normal) <= _CLIP_EPS:
-            yield a + lo * direction
-            yield a + hi * direction
-
-
-def preview_gyroid(gyroid):
-    """Return line pairs on section planes for a lightweight, clipped preview."""
-    stock = gyroid.stock
-    return [
-        point
-        for axis in range(3)
-        for section in _PREVIEW_SLICES
-        for a, b in _section_lines(gyroid, axis, stock.low[axis] + section * stock.size[axis])
-        for point in _clip_preview_line(stock, a, b)
-    ]

@@ -587,7 +587,7 @@ class LATTICE_PT_main(bpy.types.Panel):
             layout.label(text="Settings changed. Click Update Preview.", icon="INFO")
         elif state is not None and not stale:
             if settings.cell == "GYROID":
-                layout.label(text="Teal · gyroid sections")
+                layout.label(text="Teal · shaded gyroid preview")
             elif settings.cell == "VORONOI":
                 layout.label(text=f"{prod(state.counts):,} sites  ·  {state.segments:,} segments")
             else:
@@ -595,8 +595,10 @@ class LATTICE_PT_main(bpy.types.Panel):
                 layout.label(text=f"{summary}  ·  {state.segments:,} segments")
             low, high = state.triangle_range
             layout.label(text=f"Estimated {low:,}–{high:,} triangles")
-            method = state.method.lower()
-            layout.label(text=f"{state.voxel:.3g} mm generation voxel · {method}")
+            if settings.cell == "GYROID":
+                layout.label(text=f"{state.voxel:.3g} mm gyroid sampling step")
+            else:
+                layout.label(text=f"{state.voxel:.3g} mm generation voxel · {state.method.lower()}")
             if not context.space_data.overlay.show_overlays:
                 layout.label(text="Turn on overlays to see the preview.", icon="INFO")
             if "depth" in state.geometries:
@@ -689,7 +691,8 @@ class LATTICE_PT_mesh(bpy.types.Panel):
         _properties(layout)
         if settings.cell != "GYROID":
             layout.prop(settings, "mesh_method")
-        layout.prop(settings, "voxel_size_mm", text="Voxel Size (mm)")
+        step_label = "Sampling Step (mm)" if settings.cell == "GYROID" else "Voxel Size (mm)"
+        layout.prop(settings, "voxel_size_mm", text=step_label)
         if settings.cell != "GYROID" and settings.mesh_method != "DENSE":
             layout.prop(settings, "mesh_adaptivity")
         layout.prop(settings, "cleanup_slivers")

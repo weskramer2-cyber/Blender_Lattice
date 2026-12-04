@@ -1,4 +1,4 @@
-"""Verify the gyroid TPMS section preview, clipped bake, and kept-solid faces.
+"""Verify the gyroid TPMS shaded preview, clipped bake, and kept-solid faces.
 
 Run with blender -b --factory-startup --python-exit-code 1 --python tests/test_gyroid_integration.py.
 Pass the package's parent directory after -- when running from staging.
@@ -43,13 +43,16 @@ def check_preview(context, source):
     assert state is not None and not stale and set(context.scene.objects) == objects
     assert "grid" not in state.geometries and not len(state.geometries.get("beams", ()))
     points = state.geometries["tpms"]
-    assert len(points) >= 48 and len(points) % 2 == 0 and np.isfinite(points).all()
+    faces = state.tpms_faces
+    assert len(points) >= 48 and np.isfinite(points).all()
+    assert faces is not None and faces.shape[1] == 3 and len(faces) >= 48
+    assert 0 <= faces.min() <= faces.max() < len(points)
     local = source.matrix_world.inverted()
     assert all(
         all(abs(value) <= bound + 0.00005 for value, bound in zip(local @ Vector(point), HALF_SIZE))
         for point in points
-    ), "TPMS section preview exceeded the source solid"
-    return len(points) // 2
+    ), "TPMS shaded preview exceeded the source solid"
+    return len(faces)
 
 
 def baked_output(context, source):
@@ -103,11 +106,11 @@ def main():
     settings.use_edge_beams = False
     source = create_stock(context)
 
-    lines = check_preview(context, source)
+    triangles = check_preview(context, source)
     first, fill = baked_output(context, source)
     unmarked_hits = first_face_hits(source, first)
     assert unmarked_hits <= 58, f"Fixture should have open areas on the unmarked face ({unmarked_hits}/63 hits)"
-    print(f"PASS: gyroid preview {lines:,} clipped lines; {len(first.data.polygons):,} closed faces, fill {fill:.1%}", flush=True)
+    print(f"PASS: gyroid preview {triangles:,} shaded triangles; {len(first.data.polygons):,} closed faces, fill {fill:.1%}", flush=True)
 
     assert bpy.ops.lattice.show_source() == {"FINISHED"}
     assert context.active_object == source and not source.hide_get()

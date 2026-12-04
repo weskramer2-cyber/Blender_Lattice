@@ -18,6 +18,7 @@ from .gyroid import mesh_gyroid, prepare_gyroid
 from .normal_flow import NormalFlow
 from .native_volume import beam_volume, supports_sparse_volume
 from .solid_faces import preserved_face_indices
+from .thin_gyroid import mesh_thin_gyroid
 from .volume import VolumeBudgetError, mesh_from_beams
 from .voronoi import iter_voronoi
 from .voronoi_net import voronoi_net_paths
@@ -466,19 +467,19 @@ def _beam_mesh(vertices, faces):
         raise
 
 
-def _mesh_beam_volume(context, beams, voxel, settings):
+def _mesh_beam_volume(context, beams, voxel, method, adaptivity):
     sparse = supports_sparse_volume()
-    if settings.mesh_method != "SPARSE":
+    if method != "SPARSE":
         try:
             vertices, faces = mesh_from_beams(beams, voxel)
         except VolumeBudgetError:
-            if settings.mesh_method != "AUTO" or not sparse:
+            if method != "AUTO" or not sparse:
                 raise
         else:
             return _beam_mesh(vertices, faces), "DENSE"
     if not sparse:
         raise ValueError("Sparse OpenVDB meshing is unavailable in this Blender build. Choose Auto or Dense.")
-    return beam_volume(context, beams, voxel, settings.mesh_adaptivity), "SPARSE"
+    return beam_volume(context, beams, voxel, adaptivity), "SPARSE"
 
 
 def _component_volume(vertices):
@@ -580,19 +581,34 @@ def build_lattice(context, source, settings):
         return obj
 
     try:
+        thin_wall = plan.gyroid is not None and plan.gyroid.thin_wall
         if plan.gyroid is not None:
-            vertices, faces = mesh_gyroid(plan.gyroid, edge_beams=plan.beams)
+            if thin_wall:
+                vertices, faces = mesh_thin_gyroid(plan.gyroid)
+            else:
+                vertices, faces = mesh_gyroid(plan.gyroid, edge_beams=plan.beams)
             volume_mesh, method = _beam_mesh(vertices, faces), "IMPLICIT"
         else:
             beams = plan.beams
             if not plan.grid.contour and (settings.cell == "VORONOI" or surface_net_enabled(settings)):
                 beams = list(_beams_near_stock(stock, beams, plan.grid.direction, voxel))
-            volume_mesh, method = _mesh_beam_volume(context, beams, voxel, settings)
+            volume_mesh, method = _mesh_beam_volume(
+                context, beams, voxel, settings.mesh_method, settings.mesh_adaptivity,
+            )
         work_meshes.append(volume_mesh)
         lattice = bpy.data.objects.new(volume_mesh.name, volume_mesh)
         work_objects.append(lattice)
         collection.objects.link(lattice)
         boundary = work_object("Lattice clipping solid", stock.vertices, stock.faces)
+        if thin_wall and plan.beams:
+            edge_voxel = min(voxel, settings.edge_beam_diameter_mm / 3.0)
+            edge_mesh, _ = _mesh_beam_volume(context, plan.beams, edge_voxel, "AUTO", 0.15)
+            work_meshes.append(edge_mesh)
+            edge_volume = bpy.data.objects.new("Marked edge volume", edge_mesh)
+            work_objects.append(edge_volume)
+            collection.objects.link(edge_volume)
+            union = lattice.modifiers.new("Use marked edge beams", "BOOLEAN")
+            union.operation, union.solver, union.object = "UNION", "MANIFOLD", edge_volume
         patch = None
         if stock.preserved and settings.preserve_depth_mm > 0:
             ids = dict.fromkeys(index for face in stock.preserved for index in face)
@@ -611,7 +627,8 @@ def build_lattice(context, source, settings):
         clip.operation, clip.solver, clip.object = "INTERSECT", "MANIFOLD", boundary
         depsgraph = context.evaluated_depsgraph_get()
         result_mesh = bpy.data.meshes.new_from_object(lattice.evaluated_get(depsgraph), depsgraph=depsgraph)
-        _validate_result(result_mesh, voxel, settings.cleanup_slivers)
+        cleanup_scale = min(voxel, plan.gyroid.wall / 2.4) if thin_wall else voxel
+        _validate_result(result_mesh, cleanup_scale, settings.cleanup_slivers)
 
         # Bake physical scale into mesh coordinates, leaving result transforms at unit scale.
         scene_scale = 1000.0 * context.scene.unit_settings.scale_length
