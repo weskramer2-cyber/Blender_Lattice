@@ -14,6 +14,10 @@ from .demo import create_breastplate
 from .engine import build_lattice, surface_net_enabled
 from .feature_edges import detect_feature_edges, marked_edge_indices, set_edge_marks
 from . import preview
+from .preparation_ops import (
+    LATTICE_OT_clean_selections, LATTICE_OT_prepare_mesh_copy, LATTICE_OT_show_original,
+    activate_object as _activate, can_prepare as _can_prepare,
+)
 from .solid_faces import LATTICE_OT_paint_solid_faces, PRESERVE_ATTRIBUTE, preserved_edit_faces
 from .solid_picker import LATTICE_OT_pick_solid_region, set_face_marks
 
@@ -74,6 +78,38 @@ class LatticeSettings(bpy.types.PropertyGroup):
     prepare_face_angle: FloatProperty(
         name="Face Angle", subtype="ANGLE", min=0.0, max=pi, default=radians(20.0),
         description="Maximum normal deviation for connected polygons in a picked face patch",
+    )
+    prepare_normal_smoothing: FloatProperty(
+        name="Normal Smoothing", subtype="ANGLE", min=0.0, max=radians(40.0), default=radians(12.0),
+        description="Reduce triangle-normal noise when picking face regions. Zero uses the facet normals",
+    )
+    cleanup_target: EnumProperty(
+        name="Cleanup Target",
+        items=(("BOTH", "Both", "Clean the selected faces and beam edges"),
+               ("FACE", "Faces", "Clean only the selected faces"),
+               ("EDGE", "Edges", "Clean only the marked beam edges")),
+        default="BOTH",
+    )
+    cleanup_size_mm: FloatProperty(
+        name="Cleanup Size", min=0.01, soft_max=25.0, default=8.0, precision=2,
+        description="Maximum size of small face holes, stray marks, and aligned edge gaps to clean",
+    )
+    prep_options: BoolProperty(name="Preparation Settings", default=False)
+    prep_weld_mm: FloatProperty(
+        name="Weld Distance", min=0.0, soft_max=0.5, default=0.01, precision=3,
+        description="Join duplicate and near-coincident vertices along open mesh seams",
+    )
+    prep_planar_mm: FloatProperty(
+        name="Planar Tolerance", min=0.0, soft_max=1.0, default=0.05, precision=3,
+        description="Merge connected facets that stay this close to one plane",
+    )
+    prep_planar_angle: FloatProperty(
+        name="Planar Angle", subtype="ANGLE", min=0.0, max=radians(15.0), default=radians(5.0),
+        description="Maximum normal deviation from a planar patch before retaining a boundary",
+    )
+    prep_max_edge_mm: FloatProperty(
+        name="Target Edge", min=0.0, soft_max=30.0, default=0.0, precision=2,
+        description="Refine coarse triangles on the working copy. Zero keeps consolidated planar patches",
     )
     feature_angle: FloatProperty(
         name="Edge Angle", subtype="ANGLE", min=radians(1.0), max=pi, default=radians(40.0),
@@ -164,14 +200,6 @@ def _source_object(active):
             if isinstance(source, bpy.types.Object):
                 return source
         return active
-
-
-def _activate(context, obj):
-    for selected in context.selected_objects:
-        selected.select_set(False)
-    obj.hide_set(False)
-    obj.select_set(True)
-    context.view_layer.objects.active = obj
 
 
 class LATTICE_OT_breastplate(bpy.types.Operator):
@@ -328,13 +356,6 @@ class LATTICE_OT_select_marked(bpy.types.Operator):
         return {"FINISHED"}
 
 
-def _can_prepare(context):
-    source = context.active_object
-    return (context.mode == "OBJECT" and source is not None and source.type == "MESH"
-            and source.is_editable and source.data.is_editable and _source_object(source) == source
-            and source.visible_get())
-
-
 class LATTICE_OT_find_feature_edges(bpy.types.Operator):
     bl_idname = "lattice.find_feature_edges"
     bl_label = "Find Feature Edges"
@@ -394,7 +415,7 @@ class LATTICE_OT_clear_preparation(bpy.types.Operator):
 class LATTICE_OT_preview(bpy.types.Operator):
     bl_idname = "lattice.preview"
     bl_label = "Update Preview"
-    bl_description = "Show the selected grid, beam, or voxel preview and estimate the mesh size"
+    bl_description = "Show the selected grid or beam preview and estimate the mesh size"
 
     @classmethod
     def poll(cls, context):
@@ -433,10 +454,31 @@ def _draw_preparation(layout, context, source, settings):
         layout.label(text="Show the source solid to pick its faces and edges.", icon="INFO")
         return
 
+    imported = layout.box()
+    imported.label(text="Imported Mesh", icon="MESH_DATA")
+    imported.operator("lattice.prepare_mesh_copy", icon="MOD_REMESH")
+    if isinstance(source.get("lattice_prepared_from"), bpy.types.Object):
+        imported.operator("lattice.show_original")
+        before = source.get("lattice_prepared_input_faces", 0)
+        after = source.get("lattice_prepared_output_faces", 0)
+        imported.label(text=f"Prepared copy · {before:,} to {after:,} faces")
+    imported.prop(settings, "prep_options", toggle=True)
+    if settings.prep_options:
+        imported.prop(settings, "prep_weld_mm", text="Weld (mm)")
+        imported.prop(settings, "prep_planar_mm", text="Planar Tol. (mm)")
+        imported.prop(settings, "prep_planar_angle")
+        imported.prop(settings, "prep_max_edge_mm", text="Target Edge (mm)")
+
+    cleanup = layout.box()
+    cleanup.prop(settings, "cleanup_size_mm", text="Cleanup Size (mm)")
+    cleanup.row(align=True).prop(settings, "cleanup_target", expand=True)
+    cleanup.operator("lattice.clean_selections", icon="BRUSH_DATA")
+
     state = preview.preparation_state(context, source)
     faces = layout.box()
     faces.label(text="Faces to Keep Solid", icon="FACESEL")
     faces.prop(settings, "prepare_face_angle")
+    faces.prop(settings, "prepare_normal_smoothing")
     faces.prop(settings, "preserve_depth_mm", text="Solid Depth (mm)")
     row = faces.row(align=True)
     row.operator("lattice.pick_solid_region", text="Pick Face Patches").target = "FACE"
@@ -619,7 +661,8 @@ _CLASSES = (
     LatticeSettings, LATTICE_OT_breastplate, LATTICE_OT_generate, LATTICE_OT_show_source,
     LATTICE_OT_mark_faces, LATTICE_OT_clear_faces, LATTICE_OT_select_marked,
     LATTICE_OT_paint_solid_faces, LATTICE_OT_pick_solid_region, LATTICE_OT_find_feature_edges,
-    LATTICE_OT_clear_preparation, LATTICE_OT_preview, LATTICE_OT_clear_preview,
+    LATTICE_OT_clear_preparation, LATTICE_OT_clean_selections, LATTICE_OT_prepare_mesh_copy,
+    LATTICE_OT_show_original, LATTICE_OT_preview, LATTICE_OT_clear_preview,
     LATTICE_PT_main, LATTICE_PT_grid, LATTICE_PT_beams, LATTICE_PT_mesh,
 )
 

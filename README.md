@@ -6,11 +6,15 @@ Blender Lattice turns a closed solid mesh into a beam lattice. The example is a 
 
 Install the ZIP from **Edit → Preferences → Get Extensions → Install from Disk**. In the 3D View sidebar, open **Lattice → Prepare Solid**. Select your source mesh or add the demo breastplate. **Show Source** switches back from a generated lattice.
 
-- **Pick Face Patches** marks a clicked face and adjacent faces within **Face Angle**. The picker limits both local and cumulative normal change from the first face. Coplanar triangles are picked together, and the angle limits how far a selection spreads around a curve. The orange overlay shows the faces that receive inward skin at **Solid Depth**. The demo starts with 426 marked lower mounting-band faces.
+- **Prepare Mesh Copy** welds close import seams and consolidates compatible planar facets into patches on separate working stock. It preserves creases, material boundaries, and existing lattice marks when supported. **Preparation Settings** exposes weld distance and planar tolerances. Use a positive **Target Edge** to subdivide coarse edges into a finer triangulation. **Show Original** switches back to the input mesh. Authored data such as UVs and vertex weights can require the copy to retain its original topology.
+- **Clean Selections** fills small enclosed holes, trims stray marks and narrow protrusions, and closes short aligned gaps in beam-edge marks. Choose **Faces**, **Edges**, or **Both**, and set **Cleanup Size** in millimeters. Cleanup edits marked regions and edges while leaving the surface geometry in place.
+- **Pick Face Patches** marks a clicked face and adjacent faces within **Face Angle**. **Normal Smoothing** reduces the influence of jagged triangle normals while retaining creases. The picker limits both local and cumulative normal change from the first face. Coplanar triangles are picked together, and the angle limits how far a selection spreads around a curve. The orange overlay shows the faces that receive inward skin at **Solid Depth**. The demo starts with 426 marked lower mounting-band faces.
 - **Find Feature Edges** adds candidates for beam edges. **Edge Angle** measures the surface normal turn. **Fillet Reach** lets the detector measure that turn across several facets and choose ridge candidates on rounded edges. Set the reach to zero for sharp creases only. Use **Pick Edges** to refine the purple marks, and the adjacent trash button to clear marks and rerun detection.
 - Click to mark, **Shift-click** to erase, and **Esc** to finish. Mouse navigation remains available while picking. Preparation runs in Object Mode and stores the marks on the source mesh.
 - **Include Marked Edges** controls whether those edge centerlines join the lattice. They have their own **Diameter**. The source solid trims them along with the other beams.
 - Existing files can still use a painted face mask. The preparation UI shows its group only when one is already assigned. Erasing an explicit face mark leaves the existing painted membership in effect.
+
+These tools use the shape and connectivity available in the import. Finer tessellation gives you more local control where a desired boundary crosses a coarse triangle.
 
 ## 2. Choose how the grid follows the solid
 
@@ -44,6 +48,10 @@ blender -b --factory-startup --python-exit-code 1 --python "$PWD/tests/test_feat
 blender -b --factory-startup --python-exit-code 1 --python "$PWD/tests/test_feature_edge_integration.py"
 blender -b --factory-startup --python-exit-code 1 --python "$PWD/tests/test_normal_flow.py"
 blender -b --factory-startup --python-exit-code 1 --python "$PWD/tests/test_voronoi_integration.py"
+blender -b --factory-startup --python-exit-code 1 --python "$PWD/tests/test_preparation_workflow.py"
+blender -b --factory-startup --python-exit-code 1 --python "$PWD/tests/test_mesh_preparation.py"
+blender -b --factory-startup --python-exit-code 1 --python "$PWD/tests/test_selection_cleanup.py"
+blender -b --factory-startup --python-exit-code 1 --python "$PWD/tests/test_surface_regions.py"
 New-Item -ItemType Directory -Force dist
 blender --command extension build --source-dir "$PWD/blender_lattice" --output-dir "$PWD/dist"
 blender -b --factory-startup --python-exit-code 1 --python "$PWD/scripts/create_demo.py"

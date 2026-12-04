@@ -1,7 +1,6 @@
 """Pick and mark solid patches or stock edges directly in the 3D View."""
 
 from contextlib import suppress
-from math import cos
 
 import bpy
 from bpy.props import EnumProperty
@@ -12,41 +11,7 @@ from mathutils.bvhtree import BVHTree
 from . import preview
 from .feature_edges import set_edge_marks
 from .solid_faces import PRESERVE_ATTRIBUTE
-
-
-def linked_face_indices(mesh, seed_index, angle, normal_matrix=None):
-    """Find edge-connected faces within the angle of their neighbors and the seed."""
-    if not 0 <= seed_index < len(mesh.polygons):
-        raise ValueError("The selected face is no longer part of the source mesh.")
-
-    loops = mesh.loops
-    faces = mesh.polygons
-    edge_faces = [[] for _ in mesh.edges]
-    for face in faces:
-        for loop_index in face.loop_indices:
-            edge_faces[loops[loop_index].edge_index].append(face.index)
-
-    normals = [face.normal.copy() for face in faces]
-    if normal_matrix is not None:
-        normals = [(normal_matrix @ normal).normalized() for normal in normals]
-    seed = normals[seed_index]
-    cutoff = cos(angle) - 1e-6
-    linked = {seed_index}
-    pending = [seed_index]
-    while pending:
-        index = pending.pop()
-        for loop_index in faces[index].loop_indices:
-            neighbors = edge_faces[loops[loop_index].edge_index]
-            if len(neighbors) != 2:
-                continue
-            adjacent = neighbors[0] if neighbors[1] == index else neighbors[1]
-            if adjacent not in linked and normals[adjacent].length_squared > 0.0 and (
-                seed.dot(normals[adjacent]) >= cutoff
-                and normals[index].dot(normals[adjacent]) >= cutoff
-            ):
-                linked.add(adjacent)
-                pending.append(adjacent)
-    return linked
+from .surface_regions import linked_surface_faces as linked_face_indices
 
 
 def set_face_marks(mesh, face_indices, marked=True):
@@ -273,8 +238,9 @@ class LATTICE_OT_pick_solid_region(bpy.types.Operator):
             marked = (self.action == "ADD") != event.shift
             if self.target == "FACE":
                 normal_matrix = source.matrix_world.to_3x3().inverted_safe().transposed()
-                angle = context.scene.lattice_settings.prepare_face_angle
-                indices = linked_face_indices(source.data, index, angle, normal_matrix)
+                settings = context.scene.lattice_settings
+                indices = linked_face_indices(source.data, index, settings.prepare_face_angle,
+                                              normal_matrix, settings.prepare_normal_smoothing)
                 count = set_face_marks(source.data, indices, marked)
             else:
                 count = set_edge_marks(source.data, {index}, marked)
