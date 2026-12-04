@@ -63,7 +63,7 @@ class LatticeSettings(bpy.types.PropertyGroup):
     )
     show_resolution: BoolProperty(name="Mesh Resolution", default=False)
     voxel_size_mm: FloatProperty(
-        name="Voxel Size", description="Set to zero for automatic resolution based on beam diameter",
+        name="Voxel Size", description="Zero uses automatic resolution. A setting too coarse for the thinnest beam also uses automatic resolution.",
         default=0.0, min=0.0, soft_max=5.0, precision=2,
     )
 
@@ -137,6 +137,10 @@ class LATTICE_OT_generate(bpy.types.Operator):
         source.hide_set(True)
         if active != source:
             active.hide_set(True)
+        requested = context.scene.lattice_settings.voxel_size_mm
+        applied = result["lattice_voxel_mm"]
+        if requested > applied + 1e-6:
+            self.report({"INFO"}, f"Used {applied:.3g} mm voxels to resolve the thinnest beam.")
         return {"FINISHED"}
 
 
@@ -282,6 +286,10 @@ class LATTICE_PT_main(bpy.types.Panel):
         layout.prop(settings, "show_resolution", toggle=True, icon="PREFERENCES")
         if settings.show_resolution:
             layout.prop(settings, "voxel_size_mm", text="Voxel Size (mm)")
+            if source is not None and source != context.active_object:
+                applied = context.active_object.get("lattice_voxel_mm")
+                if applied is not None:
+                    layout.label(text=f"Last generated at {applied:.3g} mm")
         layout.separator()
         layout.operator("lattice.generate", icon="MOD_BUILD")
         layout.operator("lattice.add_breastplate", icon="ADD")

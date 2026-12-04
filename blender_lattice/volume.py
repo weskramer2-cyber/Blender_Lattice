@@ -14,6 +14,10 @@ _CORNERS = tuple(product((0, 1), repeat=3))
 _TETRAHEDRA = tuple((0, first, first | second, 7) for first, second, _ in permutations((4, 2, 1)))
 
 
+class VolumeBudgetError(ValueError):
+    """The dense meshing path exceeded its working grid or face limit."""
+
+
 def _tetrahedron_cases(tetrahedron):
     corners = np.asarray(_CORNERS)
     cases = {}
@@ -117,7 +121,7 @@ def _triangle_keys(field, voxels):
                 continue
             count += selected.size * len(triangles)
             if count > _MAX_TRIANGLES:
-                raise ValueError(
+                raise VolumeBudgetError(
                     f"The volume surface exceeds {_MAX_TRIANGLES:,} triangles. Increase voxel size."
                 )
             endpoints = offsets[triangles]
@@ -175,7 +179,7 @@ def mesh_from_beams(beams, voxel):
     origin = np.floor(low.min(axis=0) / voxel) * voxel
     extent = np.ceil((high.max(axis=0) - origin) / voxel) + 1
     if not np.isfinite(extent).all() or (extent > _MAX_SAMPLES).any() or prod(extent) > _MAX_SAMPLES:
-        raise ValueError(f"The volume grid exceeds {_MAX_SAMPLES:,} samples. Increase voxel size.")
+        raise VolumeBudgetError(f"The volume grid exceeds {_MAX_SAMPLES:,} samples. Increase voxel size.")
 
     shape = tuple(int(size) for size in extent)
     field = np.full(shape, band, dtype=np.float32)

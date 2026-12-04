@@ -11,7 +11,8 @@ from mathutils import Matrix, Vector
 from mathutils.bvhtree import BVHTree
 
 from .graph import iter_lattice, iter_surface_net
-from .volume import mesh_from_beams
+from .native_volume import beam_volume, supports_sparse_volume
+from .volume import VolumeBudgetError, mesh_from_beams
 
 
 PRESERVE_ATTRIBUTE = "lattice_preserve"
@@ -103,7 +104,6 @@ class Grid:
         self.direction = Vector((0.0, 0.0, 0.0))
         self.direction[self.axis] = 1.0
         self.contour = settings.mapping == "CONTOUR"
-        self.voxel = settings.voxel_size_mm
         self.spans = stock.size.copy()
         self.rays = {}
         self.inset = settings.net_diameter_mm * 0.18 if settings.surface_net else 0.0
@@ -257,6 +257,17 @@ def _beam_mesh(vertices, faces):
         raise
 
 
+def _mesh_beam_volume(context, beams, voxel):
+    try:
+        vertices, faces = mesh_from_beams(beams, voxel)
+    except VolumeBudgetError:
+        if not supports_sparse_volume():
+            raise
+    else:
+        return _beam_mesh(vertices, faces)
+    return beam_volume(context, beams, voxel)
+
+
 def _component_volume(vertices):
     """Compute the enclosed volume of a small, oriented mesh component."""
     origin = vertices[0].co
@@ -329,16 +340,13 @@ def build_lattice(context, source, settings):
     if grid.contour and settings.surface_net:
         diameters.append(settings.net_diameter_mm)
     min_diameter = min(diameters)
-    voxel = settings.voxel_size_mm or min_diameter / 3.0
-    if voxel > min_diameter / 2.0:
-        raise ValueError("Voxel Size must be at most half the smallest beam diameter.")
+    voxel = settings.voxel_size_mm
+    if not voxel or voxel > min_diameter / 2.0:
+        voxel = min_diameter / 3.0
 
     beams = _beam_paths(stock, grid, settings)
     if not beams:
         raise ValueError("No beams fit this solid. Try a smaller cell size or another depth axis.")
-    vertices, faces = mesh_from_beams(beams, voxel)
-    if not len(faces):
-        raise ValueError("Voxelization found no beams. Try a finer voxel size.")
 
     collection = context.collection
     work_objects = []
@@ -355,7 +363,7 @@ def build_lattice(context, source, settings):
         return obj
 
     try:
-        volume_mesh = _beam_mesh(vertices, faces)
+        volume_mesh = _mesh_beam_volume(context, beams, voxel)
         work_meshes.append(volume_mesh)
         lattice = bpy.data.objects.new(volume_mesh.name, volume_mesh)
         work_objects.append(lattice)
@@ -386,8 +394,7 @@ def build_lattice(context, source, settings):
         result_mesh.transform(Matrix.Scale(1.0 / scene_scale, 4))
         result = bpy.data.objects.new(f"{source.name} · {settings.cell.title()} Lattice", result_mesh)
         result.matrix_world = stock.to_world @ Matrix.Scale(scene_scale, 4)
-        for polygon in result_mesh.polygons:
-            polygon.use_smooth = True
+        result_mesh.polygons.foreach_set("use_smooth", np.ones(len(result_mesh.polygons), dtype=np.bool_))
         result["lattice_source"] = source.name
         result["lattice_source_object"] = source
         result["lattice_cell"] = settings.cell
