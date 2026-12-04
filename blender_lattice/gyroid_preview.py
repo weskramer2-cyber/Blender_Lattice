@@ -44,7 +44,7 @@ def _clip_surface(stock, vertices, faces):
         signs = face_inside[mixed]
         crosses = signs != np.roll(signs, -1, axis=1)
         pairs = np.stack((border_faces[crosses], np.roll(border_faces, -1, axis=1)[crosses]), axis=1)
-        pairs, index = np.unique(np.sort(pairs, axis=1), axis=0, return_inverse=True)
+        pairs, cut_indices = np.unique(np.sort(pairs, axis=1), axis=0, return_inverse=True)
         a, b = pairs.T
         fraction = distance[a] / (distance[a] - distance[b])
         edge_nodes = vertices[a] + (vertices[b] - vertices[a]) * fraction[:, None]
@@ -63,7 +63,7 @@ def _clip_surface(stock, vertices, faces):
             if hit is not None:
                 edge_nodes[index] = hit
         edge_ids = np.full(border_faces.shape, -1, dtype=np.int64)
-        edge_ids[crosses] = index + len(vertices)
+        edge_ids[crosses] = cut_indices + len(vertices)
         vertices = np.concatenate((vertices, edge_nodes))
 
         single = signs.sum(axis=1) == 1

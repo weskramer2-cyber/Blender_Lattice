@@ -79,10 +79,10 @@ class ShadedPreview:
             with target.bind():
                 framebuffer = gpu.state.active_framebuffer_get()
                 framebuffer.viewport_set(0, 0, *size)
-                framebuffer.clear(color=(0.0, 0.0, 0.0, 0.0), depth=1.0)
                 gpu.state.blend_set("NONE")
                 gpu.state.depth_test_set("LESS_EQUAL")
                 gpu.state.depth_mask_set(True)
+                framebuffer.clear(color=(0.0, 0.0, 0.0, 0.0), depth=1.0)
                 self.shader.bind()
                 self.shader.uniform_float("viewProjection", context.region_data.perspective_matrix)
                 self.shader.uniform_float("lightDirection", context.region_data.view_rotation @ _LIGHT)

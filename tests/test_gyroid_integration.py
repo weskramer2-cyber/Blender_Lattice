@@ -47,6 +47,9 @@ def check_preview(context, source):
     assert len(points) >= 48 and np.isfinite(points).all()
     assert faces is not None and faces.shape[1] == 3 and len(faces) >= 48
     assert 0 <= faces.min() <= faces.max() < len(points)
+    triangles = points[faces]
+    longest = np.linalg.norm(triangles - np.roll(triangles, 1, axis=1), axis=2).max()
+    assert longest < 0.010, f"A clipped preview triangle spans {1000 * longest:.2f} mm"
     local = source.matrix_world.inverted()
     assert all(
         all(abs(value) <= bound + 0.00005 for value, bound in zip(local @ Vector(point), HALF_SIZE))
