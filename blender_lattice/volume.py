@@ -104,7 +104,7 @@ def _mixed_cubes(field):
     return np.ravel_multi_index(coordinates, field.shape)
 
 
-def _triangle_keys(field, voxels):
+def _triangle_keys(field, voxels, max_triangles):
     steps = np.asarray((field.shape[1] * field.shape[2], field.shape[2], 1), dtype=np.int64)
     offsets = np.asarray(_CORNERS) @ steps
     bits = (field.ravel()[voxels[:, None] + offsets] < 0).astype(np.uint8)
@@ -120,9 +120,9 @@ def _triangle_keys(field, voxels):
             if not selected.size:
                 continue
             count += selected.size * len(triangles)
-            if count > _MAX_TRIANGLES:
+            if count > max_triangles:
                 raise VolumeBudgetError(
-                    f"The volume surface exceeds {_MAX_TRIANGLES:,} triangles. Increase voxel size."
+                    f"The volume surface exceeds {max_triangles:,} triangles. Increase voxel size."
                 )
             endpoints = offsets[triangles]
             keys = endpoints[..., 0] * field.size + endpoints[..., 1]
@@ -131,8 +131,8 @@ def _triangle_keys(field, voxels):
     return np.concatenate(chunks) if chunks else np.empty((0, 3), dtype=np.int64)
 
 
-def _extract_surface(field, origin, voxel):
-    triangles = _triangle_keys(field, _mixed_cubes(field))
+def _extract_surface(field, origin, voxel, max_triangles=_MAX_TRIANGLES):
+    triangles = _triangle_keys(field, _mixed_cubes(field), max_triangles)
     if not triangles.size:
         raise ValueError("The raster contains no beam surfaces. Decrease voxel size or increase beam diameter.")
 

@@ -14,11 +14,13 @@ from mathutils.bvhtree import BVHTree
 from .cartesian_net import projected_net_paths, projection_step
 from .feature_edges import marked_edge_vertices
 from .graph import iter_lattice, iter_surface_net
+from .gyroid import mesh_gyroid, prepare_gyroid
 from .normal_flow import NormalFlow
 from .native_volume import beam_volume, supports_sparse_volume
 from .solid_faces import preserved_face_indices
 from .volume import VolumeBudgetError, mesh_from_beams
 from .voronoi import iter_voronoi
+from .voronoi_net import voronoi_net_paths
 
 
 _AXIS = {"X": 0, "Y": 1, "Z": 2}
@@ -81,7 +83,7 @@ class Stock:
             self.preserved_triangles = [face[::-1] for face in self.preserved_triangles]
         self.tree = BVHTree.FromPolygons(self.vertices, self.triangles, all_triangles=True)
         self.weights = None
-        if settings.thickness_mode == "WEIGHT":
+        if settings.cell != "GYROID" and settings.thickness_mode == "WEIGHT":
             group = source.vertex_groups.get(settings.weight_group)
             if group is None:
                 raise ValueError("Choose a vertex group for the thickness field.")
@@ -220,10 +222,36 @@ class Grid:
         return mapped_inside
 
 
+class VoronoiDomain:
+    """Bound the scattered sites in stock space independently of the grid controls."""
+
+    contour = False
+    flow = None
+    labels = ("X", "Y", "Z")
+
+    def __init__(self, stock, settings):
+        self.axis = _AXIS[settings.depth_axis]
+        self.planar = tuple(axis for axis in range(3) if axis != self.axis)
+        self.direction = Vector(tuple(float(axis == self.axis) for axis in range(3)))
+        spacing = settings.cell_size_mm
+        self.counts = tuple(max(1, ceil(span / spacing)) for span in stock.size)
+        # A small padding lets beams cross flat stock faces before the domain ends.
+        padding = min(0.05 * spacing, 2.0)
+        self.start = stock.low - Vector((padding,) * 3)
+        self.pitch = tuple((span + 2.0 * padding) / count
+                           for span, count in zip(stock.size, self.counts))
+
+    def map(self, point):
+        return Vector(tuple(start + pitch * value for start, pitch, value
+                            in zip(self.start, self.pitch, point)))
+
+
 def surface_net_enabled(settings):
-    if settings.mapping == "CARTESIAN":
+    if settings.cell == "GYROID":
+        return False
+    if settings.cell == "VORONOI" or settings.mapping == "CARTESIAN":
         return settings.cartesian_surface_net
-    return settings.cell != "VORONOI" and settings.surface_net
+    return settings.surface_net
 
 
 def effective_voxel(settings, include_edges=False):
@@ -331,9 +359,10 @@ def _beam_paths(stock, grid, settings):
             net_segments.append(len(beams))
         beams.append((a, b, radius_at(a, is_net), radius_at(b, is_net)))
     if not grid.contour and use_net:
-        projected = list(projected_net_paths(stock, grid, beams, net_radius))
-        net_segments.extend(range(len(beams), len(beams) + len(projected)))
-        beams.extend((a, b, net_radius, net_radius) for a, b in projected)
+        net_paths = voronoi_net_paths if settings.cell == "VORONOI" else projected_net_paths
+        net = [(a, b, net_radius, net_radius) for a, b in net_paths(stock, grid, beams, net_radius)]
+        net_segments.extend(range(len(beams), len(beams) + len(net)))
+        beams.extend(net)
     return beams, net_segments
 
 
@@ -345,6 +374,7 @@ class LatticePlan:
     net_segments: list
     feature_start: int
     voxel: float
+    gyroid: object = None
 
 
 class PreviewDeferred(ValueError):
@@ -383,12 +413,19 @@ def prepare_lattice(context, source, settings, automatic=False):
     if automatic and len(source.data.polygons) > 80_000:
         raise PreviewDeferred("Detailed source mesh. Click Update Preview.")
     stock = Stock(context, source, settings)
-    grid = _make_grid(stock, settings)
-    if automatic:
-        _check_auto_preview(grid, settings)
     use_edges = settings.use_edge_beams and bool(stock.feature_edges)
-    voxel = effective_voxel(settings, use_edges)
-    beams, net_segments = _beam_paths(stock, grid, settings)
+    gyroid = None
+    if settings.cell == "GYROID":
+        grid = None
+        gyroid = prepare_gyroid(stock, settings)
+        voxel = gyroid.voxel
+        beams, net_segments = [], []
+    else:
+        grid = VoronoiDomain(stock, settings) if settings.cell == "VORONOI" else _make_grid(stock, settings)
+        if automatic:
+            _check_auto_preview(grid, settings)
+        voxel = effective_voxel(settings, use_edges)
+        beams, net_segments = _beam_paths(stock, grid, settings)
     feature_start = len(beams)
     if use_edges:
         radius = settings.edge_beam_diameter_mm * 0.5
@@ -396,9 +433,9 @@ def prepare_lattice(context, source, settings, automatic=False):
             a, b = stock.vertices[i], stock.vertices[j]
             if (a - b).length > 1e-5:
                 beams.append((a, b, radius, radius))
-    if not beams:
+    if gyroid is None and not beams:
         raise ValueError("No beams fit this solid. Try a smaller cell size or another depth axis.")
-    return LatticePlan(stock, grid, beams, net_segments, feature_start, voxel)
+    return LatticePlan(stock, grid, beams, net_segments, feature_start, voxel, gyroid)
 
 
 def _new_mesh(name, vertices, faces):
@@ -543,10 +580,14 @@ def build_lattice(context, source, settings):
         return obj
 
     try:
-        beams = plan.beams
-        if not plan.grid.contour and settings.cartesian_surface_net:
-            beams = list(_beams_near_stock(stock, beams, plan.grid.direction, voxel))
-        volume_mesh, method = _mesh_beam_volume(context, beams, voxel, settings)
+        if plan.gyroid is not None:
+            vertices, faces = mesh_gyroid(plan.gyroid, edge_beams=plan.beams)
+            volume_mesh, method = _beam_mesh(vertices, faces), "IMPLICIT"
+        else:
+            beams = plan.beams
+            if not plan.grid.contour and (settings.cell == "VORONOI" or surface_net_enabled(settings)):
+                beams = list(_beams_near_stock(stock, beams, plan.grid.direction, voxel))
+            volume_mesh, method = _mesh_beam_volume(context, beams, voxel, settings)
         work_meshes.append(volume_mesh)
         lattice = bpy.data.objects.new(volume_mesh.name, volume_mesh)
         work_objects.append(lattice)

@@ -1,6 +1,6 @@
 """Blender sidebar for generating lattice meshes from solid stock."""
 
-from math import pi, radians
+from math import pi, prod, radians
 
 import bmesh
 import bpy
@@ -27,11 +27,12 @@ _AXES = (("X", "X", "Local X"), ("Y", "Y", "Local Y"), ("Z", "Z", "Local Z"))
 
 class LatticeSettings(bpy.types.PropertyGroup):
     cell: EnumProperty(
-        name="Unit Cell",
+        name="Lattice",
         items=(("CUBIC", "Cubic", "Beams along the edges of each cube"),
                ("BCC", "Body-Centered Cubic", "Beams from each center to its eight corners"),
                ("OCTET", "Octet", "Tetrahedral and octahedral beam network"),
-               ("VORONOI", "Voronoi", "Edges of a seeded 3D Voronoi cell network")),
+               ("VORONOI", "Voronoi", "Scattered sites define an irregular 3D network of beams"),
+               ("GYROID", "Gyroid (TPMS)", "A continuous periodic sheet with two interwoven channels")),
         default="BCC",
     )
     cell_size_mm: FloatProperty(
@@ -71,6 +72,14 @@ class LatticeSettings(bpy.types.PropertyGroup):
         description="Rotate the grid around the chosen local axis",
     )
     voronoi_seed: IntProperty(name="Seed", default=42, min=0, max=2_147_483_647)
+    tpms_period_mm: FloatProperty(
+        name="Period", default=26.0, min=0.1, soft_max=80.0, precision=2,
+        description="Distance in millimeters over which the gyroid repeats on each axis",
+    )
+    tpms_wall_mm: FloatProperty(
+        name="Wall Thickness", default=4.0, min=0.1, soft_max=20.0, precision=2,
+        description="Approximate full thickness of the gyroid sheet in millimeters",
+    )
     workflow_step: EnumProperty(
         name="Workflow",
         items=(("PREPARE", "Prepare Solid", "Pick faces and edges on the source solid"),
@@ -167,7 +176,7 @@ class LatticeSettings(bpy.types.PropertyGroup):
     )
     cartesian_surface_net: BoolProperty(
         name="Surface Net", default=False,
-        description="Project the beam pattern along the net depth axis onto the front and back surfaces",
+        description="Connect beam ends at the front and back. Cartesian projects the beam pattern; Voronoi connects nearby exposed ends",
     )
     net_diameter_mm: FloatProperty(
         name="Net Diameter", default=4.8, min=0.1, soft_max=20.0, precision=2,
@@ -198,7 +207,7 @@ class LatticeSettings(bpy.types.PropertyGroup):
     )
     smooth_shading: BoolProperty(name="Smooth Shading", default=True)
     voxel_size_mm: FloatProperty(
-        name="Voxel Size", description="Zero uses automatic resolution. A setting too coarse for the thinnest beam also uses automatic resolution.",
+        name="Voxel Size", description="Zero uses automatic resolution. The thinnest beam or sheet wall determines the usable resolution",
         default=0.0, min=0.0, soft_max=5.0, precision=2,
     )
 
@@ -544,18 +553,27 @@ class LATTICE_PT_main(bpy.types.Panel):
         if source is None:
             layout.label(text="Select a closed mesh solid.")
 
-        layout.prop(settings, "mapping")
-        if settings.mapping in {"CONTOUR", "NORMAL_FLOW"}:
-            layout.prop(settings, "depth_axis")
-        if settings.mapping == "NORMAL_FLOW":
-            layout.prop(settings, "normal_alignment")
+        uses_grid = settings.cell not in {"VORONOI", "GYROID"}
         layout.prop(settings, "cell")
+        row = layout.row()
+        row.enabled = uses_grid
+        row.prop(settings, "mapping")
+        if uses_grid and settings.mapping in {"CONTOUR", "NORMAL_FLOW"}:
+            layout.prop(settings, "depth_axis")
+            if settings.mapping == "NORMAL_FLOW":
+                layout.prop(settings, "normal_alignment")
         if settings.cell == "VORONOI":
             layout.prop(settings, "voronoi_seed")
-        layout.prop(settings, "cell_size_mm", text="Cell Size (mm)")
+            layout.prop(settings, "cell_size_mm", text="Site Spacing (mm)")
+        elif settings.cell == "GYROID":
+            layout.prop(settings, "tpms_period_mm", text="Period (mm)")
+            layout.prop(settings, "tpms_wall_mm", text="Wall Thickness (mm)")
+        else:
+            layout.prop(settings, "cell_size_mm", text="Cell Size (mm)")
         layout.separator()
 
-        layout.row(align=True).prop(settings, "preview_mode", expand=True)
+        if uses_grid:
+            layout.row(align=True).prop(settings, "preview_mode", expand=True)
         layout.prop(settings, "auto_preview")
         row = layout.row(align=True)
         row.operator("lattice.preview", text="Update Preview", icon="HIDE_OFF")
@@ -568,19 +586,24 @@ class LATTICE_PT_main(bpy.types.Panel):
         elif state is not None and stale and not settings.auto_preview:
             layout.label(text="Settings changed. Click Update Preview.", icon="INFO")
         elif state is not None and not stale:
-            summary = "  ".join(f"{axis} {value}" for axis, value in zip(state.labels, state.counts))
-            layout.label(text=f"{summary}  ·  {state.segments:,} segments")
+            if settings.cell == "GYROID":
+                layout.label(text="Teal · gyroid sections")
+            elif settings.cell == "VORONOI":
+                layout.label(text=f"{prod(state.counts):,} sites  ·  {state.segments:,} segments")
+            else:
+                summary = "  ".join(f"{axis} {value}" for axis, value in zip(state.labels, state.counts))
+                layout.label(text=f"{summary}  ·  {state.segments:,} segments")
             low, high = state.triangle_range
             layout.label(text=f"Estimated {low:,}–{high:,} triangles")
-            method = "sparse" if state.method == "SPARSE" else "dense"
+            method = state.method.lower()
             layout.label(text=f"{state.voxel:.3g} mm generation voxel · {method}")
             if not context.space_data.overlay.show_overlays:
                 layout.label(text="Turn on overlays to see the preview.", icon="INFO")
             if "depth" in state.geometries:
                 layout.label(text="Cyan · through-thickness grid lines")
-            if settings.preview_mode == "BEAMS" and len(state.geometries["net"]):
+            if len(state.geometries.get("net", ())):
                 layout.label(text="Gold · front and back surface net")
-            if state.edge_count and settings.preview_mode == "BEAMS":
+            if state.edge_count and len(state.geometries.get("edges", ())):
                 layout.label(text=f"Purple · {state.edge_count:,} edge beams")
 
         layout.operator("lattice.generate", icon="MOD_BUILD")
@@ -595,7 +618,8 @@ class LATTICE_PT_grid(bpy.types.Panel):
 
     @classmethod
     def poll(cls, context):
-        return context.mode == "OBJECT" and context.scene.lattice_settings.workflow_step == "LATTICE"
+        settings = context.scene.lattice_settings
+        return context.mode == "OBJECT" and settings.workflow_step == "LATTICE" and settings.cell not in {"VORONOI", "GYROID"}
 
     def draw(self, context):
         settings = context.scene.lattice_settings
@@ -620,7 +644,8 @@ class LATTICE_PT_beams(bpy.types.Panel):
 
     @classmethod
     def poll(cls, context):
-        return context.mode == "OBJECT" and context.scene.lattice_settings.workflow_step == "LATTICE"
+        settings = context.scene.lattice_settings
+        return context.mode == "OBJECT" and settings.workflow_step == "LATTICE" and settings.cell != "GYROID"
 
     def draw(self, context):
         settings = context.scene.lattice_settings
@@ -636,11 +661,11 @@ class LATTICE_PT_beams(bpy.types.Panel):
             layout.prop(settings, "gradient_axis")
         if settings.thickness_mode == "WEIGHT" and source is not None:
             layout.prop_search(settings, "weight_group", source, "vertex_groups")
-        if settings.mapping == "CARTESIAN":
+        if settings.cell == "VORONOI" or settings.mapping == "CARTESIAN":
             layout.prop(settings, "cartesian_surface_net")
             if settings.cartesian_surface_net:
                 layout.prop(settings, "depth_axis", text="Net Depth Axis")
-        elif settings.cell != "VORONOI":
+        else:
             layout.prop(settings, "surface_net")
         if surface_net_enabled(settings):
             layout.prop(settings, "net_diameter_mm", text="Net Diameter (mm)")
@@ -662,9 +687,10 @@ class LATTICE_PT_mesh(bpy.types.Panel):
         source = _source_object(context.active_object)
         layout = self.layout
         _properties(layout)
-        layout.prop(settings, "mesh_method")
+        if settings.cell != "GYROID":
+            layout.prop(settings, "mesh_method")
         layout.prop(settings, "voxel_size_mm", text="Voxel Size (mm)")
-        if settings.mesh_method != "DENSE":
+        if settings.cell != "GYROID" and settings.mesh_method != "DENSE":
             layout.prop(settings, "mesh_adaptivity")
         layout.prop(settings, "cleanup_slivers")
         layout.prop(settings, "smooth_shading")

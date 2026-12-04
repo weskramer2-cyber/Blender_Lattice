@@ -12,6 +12,7 @@ from gpu_extras.batch import batch_for_shader
 
 from .engine import guide_paths, prepare_lattice
 from .feature_edges import marked_edge_vertices
+from .gyroid import preview_gyroid
 from .native_volume import supports_sparse_volume
 from .solid_faces import preserved_face_indices
 from .volume import _MAX_SAMPLES, _MAX_TRIANGLES
@@ -25,10 +26,17 @@ _SETTINGS = (
     "preserve_depth_mm", "voxel_size_mm", "mesh_method", "mesh_adaptivity",
     "preview_mode", "preview_solid_faces", "use_edge_beams", "edge_beam_diameter_mm",
 )
+_TPMS_SETTINGS = (
+    "cell", "tpms_period_mm", "tpms_wall_mm", "solid_weight_group", "solid_weight_threshold",
+    "preserve_depth_mm", "voxel_size_mm", "preview_solid_faces", "use_edge_beams",
+    "edge_beam_diameter_mm",
+)
+_VORONOI_IGNORED_SETTINGS = {"mapping", "normal_alignment", "grid_spin", "surface_net", "preview_mode"}
 _TINTS = {
     "grid": (0.32, 0.71, 1.0, 0.62),
     "depth": (0.12, 0.97, 1.0, 0.95),
     "beams": (0.11, 0.94, 0.80, 0.79),
+    "tpms": (0.11, 0.94, 0.80, 0.89),
     "net": (0.93, 0.84, 0.37, 0.88),
     "solid": (1.0, 0.47, 0.16, 0.55),
     "edges": (0.84, 0.48, 1.0, 0.94),
@@ -74,6 +82,13 @@ class Preparation:
 
 
 def _signature(settings):
+    if settings.cell == "GYROID":
+        return tuple(getattr(settings, key) for key in _TPMS_SETTINGS)
+    if settings.cell == "VORONOI":
+        ignored = _VORONOI_IGNORED_SETTINGS
+        if not settings.cartesian_surface_net:
+            ignored = ignored | {"depth_axis", "net_diameter_mm"}
+        return tuple(getattr(settings, key) for key in _SETTINGS if key not in ignored)
     return (
         *(getattr(settings, key) for key in _SETTINGS),
         tuple(settings.grid_pitch_mm),
@@ -167,6 +182,8 @@ def _world_array(positions, transform):
 
 
 def _estimate(plan, settings):
+    if plan.gyroid is not None:
+        return plan.gyroid.triangle_range, "IMPLICIT"
     # Lateral area of the tapered beams. Junction overlap, cap/trim faces and
     # OpenVDB simplification prevent a precise count before extraction.
     area = sum(pi * (a + b) * hypot((end - start).length, b - a)
@@ -204,9 +221,11 @@ def update_preview(context, source, settings, automatic=False):
             context.view_layer.update()
 
     stock = plan.stock
-    mode = settings.preview_mode
     geometries = {}
-    if mode == "GRID":
+    if plan.gyroid is not None:
+        geometries["tpms"] = _world_array(preview_gyroid(plan.gyroid), stock.to_world)
+
+    if settings.preview_mode == "GRID" and settings.cell not in {"VORONOI", "GYROID"}:
         guides = {"grid": []}
         if plan.grid.flow:
             guides["depth"] = []
@@ -237,7 +256,10 @@ def update_preview(context, source, settings, automatic=False):
     triangles, method = _estimate(plan, settings)
     _PREVIEW = Preview(
         scene_id=context.scene.as_pointer(), source_id=source.as_pointer(), mesh_id=source.data.as_pointer(),
-        signature=_signature(settings), counts=plan.grid.counts, labels=plan.grid.labels, voxel=plan.voxel,
+        signature=_signature(settings),
+        counts=plan.grid.counts if plan.grid else (),
+        labels=plan.grid.labels if plan.grid else (),
+        voxel=plan.voxel,
         segments=len(plan.beams), solid_faces=len(stock.preserved) if settings.preserve_depth_mm > 0 else 0,
         edge_count=len(plan.beams) - plan.feature_start,
         triangle_range=triangles, method=method, geometries=geometries,
@@ -326,7 +348,7 @@ def _draw():
     depth = gpu.state.depth_test_get()
     try:
         gpu.state.blend_set("ALPHA")
-        for kind in ("solid", "grid", "depth", "beams", "net", "edges"):
+        for kind in ("solid", "grid", "depth", "beams", "tpms", "net", "edges"):
             coords = state.geometries.get(kind)
             if coords is None or not len(coords):
                 continue

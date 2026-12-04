@@ -16,9 +16,9 @@ Install the ZIP from **Edit → Preferences → Get Extensions → Install from 
 
 These tools use the shape and connectivity available in the import. Where a desired boundary crosses a coarse triangle, set **Target Edge** when preparing the copy, then **Ctrl-click** to mark a single face. **Ctrl-Shift-click** erases a single face.
 
-## 2. Choose how the grid follows the solid
+## 2. Choose the lattice and how it follows the solid
 
-Select the **Lattice** step. Choose a grid, cell type, and cell size. **Grid Placement** exposes axis pitch, offset, and rotation. A zero pitch override takes its value from **Cell Size**.
+Select the **Lattice** step and choose a lattice. Cubic, Body-Centered Cubic and Octet use a regular grid. **Grid Placement** exposes their axis pitch, offset, and rotation. A zero pitch override takes its value from **Cell Size**. Voronoi and Gyroid use their own placement and leave the Grid control disabled.
 
 **Straight Depth** (previously **Follow Contours**) starts with a grid in the plane perpendicular to **Pad Depth Axis**. For each sampled grid position, a straight ray along that axis finds the opposing surfaces. The through-thickness grid points sit at fractions of the distance between those two hits. The outer layers take the shapes of the front and back, while depth lines share the selected axis. On the breastplate the default axis is local Y, so the footprint is XZ and the straight segments are easiest to see from the side.
 
@@ -26,7 +26,11 @@ Select the **Lattice** step. Choose a grid, cell type, and cell size. **Grid Pla
 
 **Cartesian** uses a straight grid and clips the volume to the stock. Use it for solids with multiple separated spans through a depth axis.
 
-Cubic, Body-Centered Cubic, Octet, and seeded Voronoi are available. Under **Beams and Surface Net**, turn on **Surface Net** to add front and back connections. In **Straight Depth** and **Normal-Aligned Depth** with a periodic unit cell, the net uses shared beam nodes on the two fitted outer layers. In **Cartesian**, the optional net projects the beam pattern onto the outer surfaces along **Net Depth Axis**. Cartesian has its own toggle and starts with it off.
+Under **Beams and Surface Net**, turn on **Surface Net** to add front and back connections. With **Straight Depth** and **Normal-Aligned Depth**, the net uses shared nodes on the two fitted outer layers. With **Cartesian**, it projects the beam pattern onto the outer surfaces along **Net Depth Axis**.
+
+**Voronoi** uses the seed and **Site Spacing** to place irregular sites in the stock's bounding box, then trims the beam network to the solid. Its optional surface net connects nearby beam ends that reach the visible front and back surfaces along **Net Depth Axis**. It drapes those connections on the surface and leaves openings clear.
+
+**Gyroid (TPMS)** uses a continuous implicit sheet. **Period** controls the distance over which the pattern repeats. **Wall Thickness** controls the approximate full sheet thickness. The preview shows sections through the sheet. Generation clips the sheet to the solid and includes marked solid faces and edge beams when enabled.
 
 Set the net thickness with **Net Diameter**. The **Beams** preview uses gold for the net, teal for the main beam centerlines, and purple for marked edge beams.
 
