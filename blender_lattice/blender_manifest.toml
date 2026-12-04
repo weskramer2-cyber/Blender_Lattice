@@ -1,0 +1,11 @@
+schema_version = "1.0.0"
+
+id = "blender_lattice"
+version = "0.1.0"
+name = "Blender Lattice"
+tagline = "Turn a mesh solid into a trimmed beam lattice"
+maintainer = "Blender Lattice contributors"
+type = "add-on"
+tags = ["Modeling", "Mesh"]
+blender_version_min = "4.5.0"
+license = ["SPDX:GPL-3.0-or-later"]
