@@ -80,11 +80,47 @@ def check_viewport_rays():
     print("PASS: orthographic face ray and silhouette edge mark/erase in Object Mode")
 
 
+def check_modal_screen_membership():
+    context = bpy.context
+    screen = context.window.screen
+    area = next(candidate for candidate in screen.areas if candidate.type == "VIEW_3D")
+    restored = []
+    op = picker.LATTICE_OT_pick_solid_region
+    session = SimpleNamespace(
+        _source=context.active_object,
+        _area=area,
+        _window=SimpleNamespace(screen=screen, cursor_modal_restore=lambda: restored.append("cursor")),
+        _workspace=SimpleNamespace(status_text_set=restored.append),
+        _changed=False,
+    )
+    session.cancel = lambda ctx: op.cancel(session, ctx)
+    session._finish = lambda: op._finish(session)
+    session._handle_event = lambda ctx, event: op._handle_event(session, ctx, event)
+    assert op.modal(session, context, SimpleNamespace(type="MOUSEMOVE", value="NOTHING")) == {"PASS_THROUGH"}
+    assert op.modal(session, context, SimpleNamespace(type="ESC", value="PRESS")) == {"CANCELLED"}
+    assert restored == ["cursor", None] and session._window is None
+    # An error in a subsequent pick must restore the cursor and allow another session.
+    session._window = SimpleNamespace(screen=screen, cursor_modal_restore=lambda: restored.append("cursor"))
+    session.report = lambda levels, message: restored.append((levels, message))
+
+    def fail(*args):
+        raise TypeError("simulated viewport error")
+
+    session._handle_event = fail
+    assert op.modal(session, context, SimpleNamespace(type="LEFTMOUSE", value="PRESS")) == {"CANCELLED"}
+    assert restored[-3:-1] == ["cursor", None] and session._window is None
+    assert "simulated viewport error" in restored[-1][1]
+    with context.temp_override(area=area):
+        assert bpy.ops.lattice.pick_solid_region.poll()
+    print("PASS: modal navigation, Escape, and error recovery use real Blender area RNA")
+
+
 def main():
     bpy.utils.register_class(picker.LATTICE_OT_pick_solid_region)
     try:
         check_linked_region()
         check_viewport_rays()
+        check_modal_screen_membership()
     finally:
         bpy.utils.unregister_class(picker.LATTICE_OT_pick_solid_region)
 

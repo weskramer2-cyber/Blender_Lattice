@@ -1,5 +1,6 @@
 """Pick and mark solid patches or stock edges directly in the 3D View."""
 
+from contextlib import suppress
 from math import cos
 
 import bpy
@@ -11,9 +12,6 @@ from mathutils.bvhtree import BVHTree
 from . import preview
 from .feature_edges import set_edge_marks
 from .solid_faces import PRESERVE_ATTRIBUTE
-
-
-_PICKING = False
 
 
 def linked_face_indices(mesh, seed_index, angle, normal_matrix=None):
@@ -84,6 +82,10 @@ def _contains(region, x, y):
         and region.x <= x < region.x + region.width
         and region.y <= y < region.y + region.height
     )
+
+
+def _area_is_open(window, area):
+    return window.screen is not None and any(candidate == area for candidate in window.screen.areas)
 
 
 def _view_at(area, event):
@@ -185,7 +187,7 @@ class LATTICE_OT_pick_solid_region(bpy.types.Operator):
     def poll(cls, context):
         source = context.active_object
         return (
-            not _PICKING
+            context.window is not None
             and context.mode == "OBJECT"
             and context.area is not None
             and context.area.type == "VIEW_3D"
@@ -195,10 +197,11 @@ class LATTICE_OT_pick_solid_region(bpy.types.Operator):
             and source.data.is_editable
             and not isinstance(source.get("lattice_source_object"), bpy.types.Object)
             and bool(source.data.polygons)
+            and not any(operator.bl_idname in {cls.bl_idname, cls.__name__}
+                        for operator in context.window.modal_operators)
         )
 
     def invoke(self, context, event):
-        global _PICKING
         self._source = context.active_object
         self._area = context.area
         self._window = context.window
@@ -206,38 +209,49 @@ class LATTICE_OT_pick_solid_region(bpy.types.Operator):
         self._changed = False
         noun = "a face region" if self.target == "FACE" else "an edge"
         click_action, shift_action = ("mark", "clear") if self.action == "ADD" else ("clear", "mark")
-        self._workspace.status_text_set(
-            f"Click {noun} to {click_action} · Shift-click to {shift_action} · Esc or right-click to finish"
-        )
-        self._window.cursor_modal_set("CROSSHAIR")
-        if not context.window_manager.modal_handler_add(self):
-            return self._finish()
-        _PICKING = True
-        self._area.tag_redraw()
-        return {"RUNNING_MODAL"}
+        try:
+            self._workspace.status_text_set(
+                f"Click {noun} to {click_action} · Shift-click to {shift_action} · Esc or right-click to finish"
+            )
+            self._window.cursor_modal_set("CROSSHAIR")
+            if context.window_manager.modal_handler_add(self):
+                self._area.tag_redraw()
+                return {"RUNNING_MODAL"}
+        except (ReferenceError, RuntimeError, TypeError) as error:
+            self.report({"WARNING"}, f"Could not start picking. {error}")
+        return self._finish()
 
     def _finish(self):
         self.cancel(None)
         return {"FINISHED"} if self._changed else {"CANCELLED"}
 
     def cancel(self, context):
-        global _PICKING
-        _PICKING = False
-        if self._window is not None:
-            try:
-                self._window.cursor_modal_restore()
-                self._workspace.status_text_set(None)
-                if self._area in self._window.screen.areas:
-                    self._area.tag_redraw()
-            except ReferenceError:
-                pass
-            self._window = None
+        window, self._window = getattr(self, "_window", None), None
+        if window is None:
+            return
+        with suppress(ReferenceError, RuntimeError):
+            window.cursor_modal_restore()
+        with suppress(ReferenceError, RuntimeError):
+            self._workspace.status_text_set(None)
+        with suppress(ReferenceError, RuntimeError):
+            if _area_is_open(window, self._area):
+                self._area.tag_redraw()
 
     def modal(self, context, event):
+        try:
+            return self._handle_event(context, event)
+        except (AttributeError, ReferenceError, RuntimeError, TypeError) as error:
+            result = self._finish()
+            self.report({"WARNING"}, f"Picking ended. {error}")
+            return result
+
+    def _handle_event(self, context, event):
+        if self._window is None:
+            return {"CANCELLED"}
         source = self._source
         if (
             context.mode != "OBJECT" or context.active_object != source or source.hide_get()
-            or self._area not in self._window.screen.areas
+            or not _area_is_open(self._window, self._area)
         ):
             return self._finish()
         if event.value == "PRESS" and event.type in {"ESC", "RIGHTMOUSE", "RET", "NUMPAD_ENTER"}:
