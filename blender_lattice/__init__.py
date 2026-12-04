@@ -47,12 +47,26 @@ class LatticeSettings(bpy.types.PropertyGroup):
                 "Fit the depth layers to the front and back surfaces and keep the depth lines parallel to the pad axis"),
                ("CARTESIAN", "Cartesian", "Fit a straight grid to the bounding box and trim the beams at the solid surface"),
                ("NORMAL_FLOW", "Normal-Aligned Depth",
-                "Fit the depth layers to the front and back surfaces and bend the depth lines to meet the selected face normals")),
+                "Fit the depth layers to the front and back surfaces and bend the depth lines to meet the selected face normals"),
+               ("RADIAL", "Radial Depth",
+                "Wrap the grid around a cylinder axis and fit each radial column to the inner and outer shell surfaces")),
         default="CONTOUR",
     )
     depth_axis: EnumProperty(
         name="Pad Depth Axis", items=_AXES, default="Y",
         description="Object-local axis through the pad thickness. Sets the front and back for netting and the axis of grid rotation",
+    )
+    radial_axis: EnumProperty(
+        name="Cylinder Axis", items=_AXES, default="Z",
+        description="Object-local axis along the length of the wraparound shell",
+    )
+    radial_offset_mm: FloatVectorProperty(
+        name="Center Offset", size=2, soft_min=-50.0, soft_max=50.0, precision=2,
+        description="Move the automatically fitted centerline in the two transverse object axes",
+    )
+    radial_pitch_mm: FloatVectorProperty(
+        name="Radial Grid Pitch", size=3, min=0.0, soft_max=100.0, precision=2,
+        description="Target spacing through the wall, around the arc, and along the axis. Zero uses Cell Size",
     )
     normal_alignment: EnumProperty(
         name="Align Depth To",
@@ -699,7 +713,9 @@ class LATTICE_PT_main(bpy.types.Panel):
         row = layout.row()
         row.enabled = uses_grid
         row.prop(settings, "mapping")
-        if uses_grid and settings.mapping in {"CONTOUR", "NORMAL_FLOW"}:
+        if uses_grid and settings.mapping == "RADIAL":
+            layout.prop(settings, "radial_axis")
+        elif uses_grid and settings.mapping in {"CONTOUR", "NORMAL_FLOW"}:
             layout.prop(settings, "depth_axis")
             if settings.mapping == "NORMAL_FLOW":
                 layout.prop(settings, "normal_alignment")
@@ -745,10 +761,15 @@ class LATTICE_PT_main(bpy.types.Panel):
                 layout.label(text=f"{state.voxel:.3g} mm generation voxel · {state.method.lower()}")
             if not context.space_data.overlay.show_overlays:
                 layout.label(text="Turn on overlays to see the preview.", icon="INFO")
+            if state.radial_center is not None:
+                cross_axes = (axis for axis in "XYZ" if axis != settings.radial_axis)
+                center = "  ".join(f"{axis} {value:.3g}" for axis, value in zip(cross_axes, state.radial_center))
+                layout.label(text=f"Center · {center} mm")
             if "depth" in state.geometries:
                 layout.label(text="Cyan · through-thickness grid lines")
             if len(state.geometries.get("net", ())):
-                layout.label(text="Gold · front and back surface net")
+                label = "inner and outer surface net" if uses_grid and settings.mapping == "RADIAL" else "front and back surface net"
+                layout.label(text=f"Gold · {label}")
             if len(state.geometries.get("patch", ())):
                 layout.label(text="Amber · imported surface mesh")
             if state.edge_count and len(state.geometries.get("edges", ())):
@@ -776,6 +797,14 @@ class LATTICE_PT_grid(bpy.types.Panel):
         layout = self.layout
         layout.enabled = jobs.active() is None
         _properties(layout)
+        if settings.mapping == "RADIAL":
+            for i, label in enumerate(("Wall", "Arc", "Axial")):
+                layout.prop(settings, "radial_pitch_mm", index=i, text=f"{label} Pitch (mm)")
+            cross_axes = (axis for axis in "XYZ" if axis != settings.radial_axis)
+            for i, axis in enumerate(cross_axes):
+                layout.prop(settings, "radial_offset_mm", index=i, text=f"Center {axis} Offset (mm)")
+            layout.prop(settings, "grid_spin", text="Arc Phase")
+            return
         labels = ("X", "Y", "Z")
         for i, label in enumerate(labels):
             layout.prop(settings, "grid_pitch_mm", index=i, text=f"{label} Pitch (mm)")

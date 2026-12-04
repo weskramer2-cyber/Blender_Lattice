@@ -16,6 +16,7 @@ from .feature_edges import marked_edge_vertices
 from .graph import iter_lattice, iter_surface_net
 from .gyroid import mesh_gyroid, prepare_gyroid
 from .normal_flow import NormalFlow
+from .radial_grid import RadialGrid
 from .native_volume import beam_volume, supports_sparse_volume
 from .solid_faces import preserved_face_indices
 from .surface_inputs import read_surface_patch
@@ -128,6 +129,7 @@ class Grid:
         self.planar = tuple(axis for axis in range(3) if axis != self.axis)
         self.direction = Vector(tuple(float(axis == self.axis) for axis in range(3)))
         self.contour = settings.mapping in {"CONTOUR", "NORMAL_FLOW"}
+        self.radial = self.closed_arc = False
         self.flow = NormalFlow(stock, self.direction) if settings.mapping == "NORMAL_FLOW" else None
         self.normal_alignment = settings.normal_alignment
         self.rays = {}
@@ -200,7 +202,7 @@ class Grid:
         if first_exit is None:
             return None
         if abs(first_exit[depth] - back[depth]) > 10.0 * _RAY_EPSILON_MM:
-            raise ValueError("A contour ray crosses multiple solid spans. Use Cartesian mapping or another depth axis.")
+            raise ValueError("A contour ray crosses multiple solid spans. Try Radial Depth, Cartesian, or another depth axis.")
         if self.flow:
             return self.flow.column(front_hit, back_hit, self.normal_alignment)
         return front[depth], back[depth]
@@ -236,6 +238,8 @@ class VoronoiDomain:
     """Bound the scattered sites in stock space independently of the grid controls."""
 
     contour = False
+    radial = False
+    closed_arc = False
     flow = None
     labels = ("X", "Y", "Z")
 
@@ -278,10 +282,13 @@ def effective_voxel(settings, include_edges=False):
 
 
 def _make_grid(stock, settings):
-    pitches = tuple(value or settings.cell_size_mm for value in settings.grid_pitch_mm)
-    offset = Vector(settings.grid_offset_mm)
-    rotation = Matrix.Rotation(settings.grid_spin, 3, settings.depth_axis)
-    grid = Grid(stock, settings, pitches, offset, rotation)
+    if settings.mapping == "RADIAL":
+        grid = RadialGrid(stock, settings)
+    else:
+        pitches = tuple(value or settings.cell_size_mm for value in settings.grid_pitch_mm)
+        offset = Vector(settings.grid_offset_mm)
+        rotation = Matrix.Rotation(settings.grid_spin, 3, settings.depth_axis)
+        grid = Grid(stock, settings, pitches, offset, rotation)
     if prod(grid.counts) > _MAX_CELLS:
         raise ValueError("The grid exceeds 12,000 cells. Increase Cell Size or an axis pitch.")
     return grid
@@ -315,15 +322,22 @@ def mapped_paths(grid, paths, settings):
             last_point, last_mapped = point, mapped
 
 
-def _graph_paths(points, edges):
-    return (tuple(sorted((points[a], points[b]))) for a, b in edges)
+def _graph_paths(grid, points, edges):
+    if not grid.closed_arc:
+        return (tuple(sorted((points[a], points[b]))) for a, b in edges)
+    axis = grid.angle_axis
+    seam = grid.counts[axis]
+    # Keep the last angular cell and omit only the edges that duplicate
+    # the zero-angle line. Its end points still map onto the same seam nodes.
+    return (tuple(sorted((points[a], points[b]))) for a, b in edges
+            if points[a][axis] != seam or points[b][axis] != seam)
 
 
 def guide_paths(grid, settings):
     points, edges = iter_lattice("CUBIC", grid.counts)
     paths = (
-        (start, end, "depth" if grid.flow and start[grid.axis] != end[grid.axis] else "grid")
-        for start, end in _graph_paths(points, edges)
+        (start, end, "depth" if (grid.flow or grid.radial) and start[grid.axis] != end[grid.axis] else "grid")
+        for start, end in _graph_paths(grid, points, edges)
     )
     return mapped_paths(grid, paths, settings)
 
@@ -333,11 +347,11 @@ def _beam_paths(stock, grid, settings):
         points, edges = iter_voronoi(grid.counts, settings.voronoi_seed, spacing=grid.pitch)
     else:
         points, edges = iter_lattice(settings.cell, grid.counts)
-    paths = dict.fromkeys(_graph_paths(points, edges), "beams")
+    paths = dict.fromkeys(_graph_paths(grid, points, edges), "beams")
     use_net = surface_net_enabled(settings)
     if grid.contour and use_net:
         points, edges = iter_surface_net(settings.cell, grid.counts, grid.axis)
-        for pair in _graph_paths(points, edges):
+        for pair in _graph_paths(grid, points, edges):
             paths[pair] = "net"
 
     radius_start = 0.5 * settings.diameter_mm

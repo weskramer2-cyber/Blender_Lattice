@@ -72,6 +72,7 @@ class Preview:
     geometries: dict
     patch_key: tuple | None = None
     patch_faces: int = 0
+    radial_center: tuple | None = None
     tpms_faces: np.ndarray | None = None
     dirty: bool = False
     batches: dict = field(default_factory=dict)
@@ -102,6 +103,8 @@ def _signature(settings):
         *(getattr(settings, key) for key in _SETTINGS),
         tuple(settings.grid_pitch_mm),
         tuple(settings.grid_offset_mm),
+        *((settings.radial_axis, tuple(settings.radial_offset_mm), tuple(settings.radial_pitch_mm))
+          if settings.mapping == "RADIAL" else ()),
     )
 
 
@@ -318,10 +321,12 @@ def _build_preview_steps(context, source, settings, automatic, expected):
 
     if settings.preview_mode == "GRID" and settings.cell not in {"VORONOI", "GYROID"}:
         guides = {"grid": []}
-        if plan.grid.flow:
+        if plan.grid.flow or plan.grid.radial:
             guides["depth"] = []
         for a, b, kind in guide_paths(plan.grid, settings):
-            guides[kind].extend((a, b))
+            lines = _clip_line(stock, a, b) if plan.grid.radial else ((a, b),)
+            for line in lines:
+                guides[kind].extend(line)
         geometries = {kind: _world_array(points, stock.to_world) for kind, points in guides.items()}
     else:
         net_ids = set(plan.net_segments)
@@ -367,6 +372,10 @@ def _build_preview_steps(context, source, settings, automatic, expected):
         triangle_range=triangles, method=method, geometries=geometries, tpms_faces=tpms_faces,
         patch_key=_patch_key(source),
         patch_faces=len(stock.surface_patch.faces) if stock.surface_patch is not None else 0,
+        radial_center=(
+            tuple(plan.grid.center[index] for index in plan.grid.transverse)
+            if plan.grid is not None and plan.grid.radial else None
+        ),
     )
     _LAST_REQUEST = _request_key(context, source, settings)
     _DUE = 0.0
