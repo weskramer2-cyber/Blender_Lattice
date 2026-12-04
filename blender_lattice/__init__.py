@@ -13,6 +13,7 @@ from bpy.props import (
 
 from .demo import create_breastplate
 from .engine import build_lattice, build_lattice_steps, surface_net_enabled
+from .paint_inputs import color_face_indices, material_face_indices
 from .feature_edges import clear_edge_marks, detect_feature_edges, excluded_edge_indices, set_edge_marks
 from . import jobs, preview
 from .preparation_ops import (
@@ -183,8 +184,24 @@ class LatticeSettings(bpy.types.PropertyGroup):
         name="Net Diameter", default=4.8, min=0.1, soft_max=20.0, precision=2,
     )
     preserve_depth_mm: FloatProperty(
-        name="Solid Face Depth", description="Thickness inward from explicitly marked or weight-painted faces",
+        name="Solid Face Depth", description="Thickness inward from kept faces and the separate surface mesh",
         default=5.0, min=0.0, soft_max=20.0, precision=2,
+    )
+    imported_surface_mode: EnumProperty(
+        name="Mark From",
+        items=(("MATERIAL", "Material", "Use the material assigned to each imported face"),
+               ("COLOR", "Paint Color", "Match a color stored on imported mesh points or corners")),
+        default="MATERIAL",
+    )
+    imported_material_name: StringProperty(name="Material")
+    imported_color_attribute: StringProperty(name="Color Attribute")
+    imported_surface_color: FloatVectorProperty(
+        name="Keep Color", subtype="COLOR_GAMMA", size=3, min=0.0, max=1.0,
+        default=(1.0, 0.0, 0.0), description="Match this imported RGB color",
+    )
+    imported_color_tolerance: FloatProperty(
+        name="Color Tolerance", min=0.0, max=1.0, default=0.04, precision=3,
+        description="Maximum difference in each RGB channel, from zero to one",
     )
     solid_weight_group: StringProperty(name="Paint Group")
     solid_weight_threshold: FloatProperty(
@@ -515,6 +532,52 @@ class LATTICE_OT_clear_preview(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class LATTICE_OT_mark_imported_surfaces(bpy.types.Operator):
+    bl_idname = "lattice.mark_imported_surfaces"
+    bl_label = "Add Imported Marks"
+    bl_description = "Mark the imported faces that match the selected material or paint color"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return jobs.active() is None and _can_prepare(context)
+
+    def execute(self, context):
+        source = context.active_object
+        mesh = source.data
+        settings = context.scene.lattice_settings
+        try:
+            if settings.imported_surface_mode == "MATERIAL":
+                matches = material_face_indices(mesh, source, settings.imported_material_name)
+            else:
+                attribute = settings.imported_color_attribute
+                if not attribute and mesh.color_attributes.active_color is not None:
+                    attribute = mesh.color_attributes.active_color.name
+                matches = color_face_indices(mesh, attribute, settings.imported_surface_color,
+                                             settings.imported_color_tolerance)
+            marked = set_face_marks(mesh, matches)
+        except (ValueError, RuntimeError) as error:
+            self.report({"ERROR"}, str(error))
+            return {"CANCELLED"}
+
+        if not matches:
+            self.report({"INFO"}, "No faces match the selected material or color.")
+            return {"CANCELLED"}
+        if marked:
+            preview.invalidate(context)
+            preview.update_preparation(context, source, settings)
+        self.report({"INFO"}, f"Matched {len(matches):,} faces. Added {marked:,} solid marks.")
+        return {"FINISHED"}
+
+
+def _valid_surface_patch(source, candidate):
+    return candidate is not None and candidate != source and candidate.type == "MESH" and candidate.data != source.data
+
+
+def _surface_patch_changed(source, context):
+    preview.invalidate(context)
+
+
 def _properties(layout):
     layout.use_property_split = True
     layout.use_property_decorate = False
@@ -562,6 +625,23 @@ def _draw_preparation(layout, context, source, settings):
         faces.label(text=f"Orange · {state.solid_faces:,} marked faces")
     if settings.solid_weight_group:
         faces.prop_search(settings, "solid_weight_group", source, "vertex_groups", text="Legacy Mask")
+
+    separate = layout.box()
+    separate.label(text="Separate Surface Mesh", icon="MESH_DATA")
+    separate.prop(source, "lattice_surface_patch", text="Surface Mesh")
+    if state is not None and state.patch_faces:
+        separate.label(text=f"Amber · {state.patch_faces:,} imported surface faces")
+
+    painted = layout.box()
+    painted.label(text="Imported Surface Color", icon="MATERIAL")
+    painted.row(align=True).prop(settings, "imported_surface_mode", expand=True)
+    if settings.imported_surface_mode == "MATERIAL":
+        painted.prop_search(settings, "imported_material_name", source, "material_slots")
+    else:
+        painted.prop_search(settings, "imported_color_attribute", source.data, "attributes")
+        painted.prop(settings, "imported_surface_color")
+        painted.prop(settings, "imported_color_tolerance")
+    painted.operator("lattice.mark_imported_surfaces")
 
     edges = layout.box()
     edges.label(text="Edges to Turn into Beams", icon="EDGESEL")
@@ -669,6 +749,8 @@ class LATTICE_PT_main(bpy.types.Panel):
                 layout.label(text="Cyan · through-thickness grid lines")
             if len(state.geometries.get("net", ())):
                 layout.label(text="Gold · front and back surface net")
+            if len(state.geometries.get("patch", ())):
+                layout.label(text="Amber · imported surface mesh")
             if state.edge_count and len(state.geometries.get("edges", ())):
                 layout.label(text=f"Purple · {state.edge_count:,} edge beams")
 
@@ -780,7 +862,7 @@ _CLASSES = (
     LATTICE_OT_mark_faces, LATTICE_OT_clear_faces, LATTICE_OT_select_marked,
     LATTICE_OT_paint_solid_faces, LATTICE_OT_pick_solid_region, LATTICE_OT_find_feature_edges,
     LATTICE_OT_clear_preparation, LATTICE_OT_clean_selections, LATTICE_OT_prepare_mesh_copy,
-    LATTICE_OT_show_original, LATTICE_OT_preview, LATTICE_OT_clear_preview,
+    LATTICE_OT_show_original, LATTICE_OT_preview, LATTICE_OT_clear_preview, LATTICE_OT_mark_imported_surfaces,
     LATTICE_PT_main, LATTICE_PT_grid, LATTICE_PT_beams, LATTICE_PT_mesh,
 )
 
@@ -799,6 +881,11 @@ def register():
     for cls in _CLASSES:
         bpy.utils.register_class(cls)
     bpy.types.Scene.lattice_settings = PointerProperty(type=LatticeSettings)
+    bpy.types.Object.lattice_surface_patch = PointerProperty(
+        name="Surface Mesh", type=bpy.types.Object, poll=_valid_surface_patch,
+        description="An aligned open mesh containing the surfaces to thicken inward",
+        update=_surface_patch_changed,
+    )
     bpy.app.timers.register(_migrate_preview_modes, first_interval=0.1)
     bpy.app.handlers.load_post.append(_migrate_preview_modes)
     jobs.register()
@@ -811,6 +898,7 @@ def unregister():
     bpy.app.handlers.load_post.remove(_migrate_preview_modes)
     if bpy.app.timers.is_registered(_migrate_preview_modes):
         bpy.app.timers.unregister(_migrate_preview_modes)
+    del bpy.types.Object.lattice_surface_patch
     del bpy.types.Scene.lattice_settings
     for cls in reversed(_CLASSES):
         bpy.utils.unregister_class(cls)

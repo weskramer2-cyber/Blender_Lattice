@@ -41,6 +41,7 @@ _TINTS = {
 
     "net": (0.93, 0.84, 0.37, 0.88),
     "solid": (1.0, 0.47, 0.16, 0.55),
+    "patch": (1.0, 0.68, 0.20, 0.65),
     "edges": (0.84, 0.48, 1.0, 0.94),
 }
 _PREVIEW = None
@@ -69,6 +70,8 @@ class Preview:
     triangle_range: tuple
     method: str
     geometries: dict
+    patch_key: tuple | None = None
+    patch_faces: int = 0
     tpms_faces: np.ndarray | None = None
     dirty: bool = False
     batches: dict = field(default_factory=dict)
@@ -82,6 +85,8 @@ class Preparation:
     solid_faces: int
     edge_count: int
     geometries: dict
+    patch_key: tuple | None = None
+    patch_faces: int = 0
     batches: dict = field(default_factory=dict)
 
 
@@ -122,15 +127,31 @@ def _same_source(state, context, source):
     )
 
 
+def _surface_object(source):
+    patch = getattr(source, "lattice_surface_patch", None)
+    return patch if patch is not None and patch.type == "MESH" else None
+
+
+def _patch_key(source):
+    patch = _surface_object(source)
+    if patch is not None:
+        return patch.as_pointer(), patch.data.as_pointer(), tuple(tuple(row) for row in patch.matrix_world)
+    return None
+
+
 def preview_state(context, source):
     state = _PREVIEW
     if _same_source(state, context, source):
-        return state, state.dirty or state.signature != _signature(context.scene.lattice_settings)
+        stale = state.dirty or state.signature != _signature(context.scene.lattice_settings)
+        return state, stale or state.patch_key != _patch_key(source)
     return None, False
 
 
 def preparation_state(context, source):
-    return _PREPARATION if _same_source(_PREPARATION, context, source) else None
+    state = _PREPARATION
+    if _same_source(state, context, source) and state.patch_key == _patch_key(source):
+        return state
+    return None
 
 
 def _source(active):
@@ -141,7 +162,7 @@ def _source(active):
 
 
 def _request_key(context, source, settings):
-    base = (context.scene.as_pointer(), source.as_pointer(), settings.workflow_step, _CHANGE_SERIAL)
+    base = (context.scene.as_pointer(), source.as_pointer(), settings.workflow_step, _CHANGE_SERIAL, _patch_key(source))
     if settings.workflow_step == "PREPARE":
         return (*base, settings.solid_weight_group, settings.solid_weight_threshold)
     return (*base, settings.auto_preview, *_signature(settings))
@@ -205,7 +226,8 @@ def _estimate(plan, settings):
         low, high = 1.0 * compactness, 2.8 * compactness
     else:
         low, high = 3.0, 7.0
-    solid = 4 * len(plan.stock.preserved) if settings.preserve_depth_mm else 0
+    patch = plan.stock.surface_patch
+    solid = 4 * (len(plan.stock.preserved) + (len(patch.faces) if patch is not None else 0)) if settings.preserve_depth_mm else 0
     return (int(surface_samples * low + solid), int(surface_samples * high + solid)), method
 
 
@@ -249,7 +271,8 @@ def _preview_steps(context, source, settings, automatic, expected):
     request, _, mesh_id, *_ = expected
     scene_id, source_id = request[:2]
     previous_source = _PENDING_SOURCE
-    _PENDING_SOURCE = scene_id, source_id, mesh_id
+    patch = _patch_key(source)
+    _PENDING_SOURCE = (scene_id, source_id, mesh_id, *(patch[:2] if patch is not None else ()))
     try:
         return (yield from _build_preview_steps(context, source, settings, automatic, expected))
     finally:
@@ -320,6 +343,14 @@ def _build_preview_steps(context, source, settings, automatic, expected):
             normal = (b - a).cross(c - a).normalized()
             faces.extend(p + normal * 0.07 for p in (a, b, c))
         geometries["solid"] = _world_array(faces, stock.to_world)
+        if stock.surface_patch is not None:
+            patch = stock.surface_patch
+            points = []
+            for i, j, k in patch.triangles:
+                a, b, c = (patch.vertices[index] for index in (i, j, k))
+                normal = (b - a).cross(c - a).normalized()
+                points.extend(point + normal * 0.07 for point in (a, b, c))
+            geometries["patch"] = _world_array(points, stock.to_world)
 
     yield 0.88, "Estimating mesh size"
     if not _same_inputs(context, source, settings, expected):
@@ -334,6 +365,8 @@ def _build_preview_steps(context, source, settings, automatic, expected):
         segments=len(plan.beams), solid_faces=len(stock.preserved) if settings.preserve_depth_mm > 0 else 0,
         edge_count=len(plan.beams) - plan.feature_start,
         triangle_range=triangles, method=method, geometries=geometries, tpms_faces=tpms_faces,
+        patch_key=_patch_key(source),
+        patch_faces=len(stock.surface_patch.faces) if stock.surface_patch is not None else 0,
     )
     _LAST_REQUEST = _request_key(context, source, settings)
     _DUE = 0.0
@@ -384,10 +417,22 @@ def update_preparation(context, source, settings):
         for index in triangle.vertices
     ] if preserved else []
     edges = [overlay_vertex(i) for pair in edge_ids for i in pair]
+    geometries = {"solid": np.asarray(points, dtype=np.float32).reshape(-1, 3),
+                  "edges": np.asarray(edges, dtype=np.float32).reshape(-1, 3)}
+    patch_faces = 0
+    patch = _surface_object(source)
+    if patch is not None and patch != source:
+        evaluated = patch.evaluated_get(context.evaluated_depsgraph_get())
+        sheet = evaluated.data
+        sheet.calc_loop_triangles()
+        geometries["patch"] = _world_array(
+            [sheet.vertices[i].co for triangle in sheet.loop_triangles for i in triangle.vertices],
+            evaluated.matrix_world,
+        )
+        patch_faces = len(sheet.polygons)
     _PREPARATION = Preparation(
-        context.scene.as_pointer(), source.as_pointer(), mesh.as_pointer(), len(preserved),
-        len(edge_ids), {"solid": np.asarray(points, dtype=np.float32).reshape(-1, 3),
-                        "edges": np.asarray(edges, dtype=np.float32).reshape(-1, 3)},
+        context.scene.as_pointer(), source.as_pointer(), mesh.as_pointer(), len(preserved), len(edge_ids),
+        geometries, patch_key=_patch_key(source), patch_faces=patch_faces,
     )
     _ensure_draw_handler()
     _redraw(context)
@@ -424,13 +469,13 @@ def _draw():
                 state.batches["tpms"] = ShadedPreview(state.geometries["tpms"], state.tpms_faces)
             state.batches["tpms"].draw(context)
         gpu.state.blend_set("ALPHA")
-        for kind in ("solid", "grid", "depth", "beams", "net", "edges"):
+        for kind in ("solid", "patch", "grid", "depth", "beams", "net", "edges"):
             coords = state.geometries.get(kind)
             if coords is None or not len(coords):
                 continue
             show_through = kind == "edges" and settings.show_hidden_edge_marks
             gpu.state.depth_test_set("LESS_EQUAL" if preparing and not show_through else "NONE")
-            mode = "TRIS" if kind == "solid" else "LINES"
+            mode = "TRIS" if kind in {"solid", "patch"} else "LINES"
             if kind not in state.batches:
                 name = "UNIFORM_COLOR" if mode == "TRIS" else "POLYLINE_UNIFORM_COLOR"
                 shader = gpu.shader.from_builtin(name)
@@ -523,7 +568,7 @@ def _source_updated(scene, depsgraph):
     identifiers = {
         identifier for state in (_PREVIEW, _PREPARATION)
         if state is not None and state.scene_id == scene_id
-        for identifier in (state.source_id, state.mesh_id)
+        for identifier in (state.source_id, state.mesh_id, *(state.patch_key[:2] if state.patch_key else ()))
     }
     if _PENDING_SOURCE is not None and _PENDING_SOURCE[0] == scene_id:
         identifiers.update(_PENDING_SOURCE[1:])

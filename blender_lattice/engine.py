@@ -18,6 +18,7 @@ from .gyroid import mesh_gyroid, prepare_gyroid
 from .normal_flow import NormalFlow
 from .native_volume import beam_volume, supports_sparse_volume
 from .solid_faces import preserved_face_indices
+from .surface_inputs import read_surface_patch
 from .thin_gyroid import mesh_thin_gyroid
 from .volume import VolumeBudgetError, mesh_from_beams
 from .voronoi import iter_voronoi
@@ -83,6 +84,14 @@ class Stock:
             self.triangles = [face[::-1] for face in self.triangles]
             self.preserved_triangles = [face[::-1] for face in self.preserved_triangles]
         self.tree = BVHTree.FromPolygons(self.vertices, self.triangles, all_triangles=True)
+
+        self.surface_patch = None
+        patch = getattr(source, "lattice_surface_patch", None)
+        if patch is not None and settings.preserve_depth_mm > 0:
+            if patch == source:
+                raise ValueError("Choose a separate open mesh for the surfaces to keep.")
+            self.surface_patch = read_surface_patch(context, self, patch)
+
         self.weights = None
         if settings.cell != "GYROID" and settings.thickness_mode == "WEIGHT":
             group = source.vertex_groups.get(settings.weight_group)
@@ -413,6 +422,10 @@ def _check_auto_preview(grid, settings):
 def prepare_lattice(context, source, settings, automatic=False):
     if automatic and len(source.data.polygons) > 80_000:
         raise PreviewDeferred("Detailed source mesh. Click Update Preview.")
+    patch = getattr(source, "lattice_surface_patch", None)
+    if automatic and settings.preserve_depth_mm > 0 and patch is not None and patch.type == "MESH":
+        if len(patch.data.polygons) > 80_000:
+            raise PreviewDeferred("Detailed surface mesh. Click Update Preview.")
     stock = Stock(context, source, settings)
     use_edges = settings.use_edge_beams and bool(stock.feature_edges)
     gyroid = None
@@ -621,6 +634,18 @@ def build_lattice_steps(context, source, settings):
         collection.objects.link(obj)
         return obj
 
+    def add_solid_skin(lattice, vertices, faces, label, outward_padding=0.0):
+        patch = work_object(label, vertices, faces)
+        depth = settings.preserve_depth_mm
+        outward = depth / 9.0 + outward_padding
+        skin = patch.modifiers.new("Thicken surfaces inward", "SOLIDIFY")
+        skin.solidify_mode = "NON_MANIFOLD"
+        skin.thickness = depth + outward
+        skin.offset = (outward - depth) / (outward + depth)
+        skin.use_rim = True
+        union = lattice.modifiers.new(label, "BOOLEAN")
+        union.operation, union.solver, union.object = "UNION", "MANIFOLD", patch
+
     def discard_work():
         while work_objects:
             bpy.data.objects.remove(work_objects.pop(), do_unlink=True)
@@ -662,19 +687,15 @@ def build_lattice_steps(context, source, settings):
             collection.objects.link(edge_volume)
             union = lattice.modifiers.new("Use marked edge beams", "BOOLEAN")
             union.operation, union.solver, union.object = "UNION", "MANIFOLD", edge_volume
-        patch = None
         if stock.preserved and settings.preserve_depth_mm > 0:
             ids = dict.fromkeys(index for face in stock.preserved for index in face)
             remap = {index: i for i, index in enumerate(ids)}
-            patch = work_object("Lattice face patches", [stock.vertices[index] for index in ids],
-                                [tuple(remap[index] for index in face) for face in stock.preserved])
-            skin = patch.modifiers.new("Thicken marked stock faces", "SOLIDIFY")
-            skin.solidify_mode = "NON_MANIFOLD"
-            skin.thickness = settings.preserve_depth_mm / 0.9
-            skin.offset = -0.8
-            skin.use_rim = True
-            union = lattice.modifiers.new("Keep marked solid faces", "BOOLEAN")
-            union.operation, union.solver, union.object = "UNION", "MANIFOLD", patch
+            vertices = [stock.vertices[index] for index in ids]
+            faces = [tuple(remap[index] for index in face) for face in stock.preserved]
+            add_solid_skin(lattice, vertices, faces, "Keep marked solid faces")
+        if stock.surface_patch is not None:
+            patch = stock.surface_patch
+            add_solid_skin(lattice, patch.vertices, patch.faces, "Keep imported surfaces", patch.max_gap_mm)
 
         clip = lattice.modifiers.new("Trim to source solid", "BOOLEAN")
         clip.operation, clip.solver, clip.object = "INTERSECT", "MANIFOLD", boundary

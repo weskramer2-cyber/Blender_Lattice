@@ -16,6 +16,10 @@ Install the ZIP from **Edit → Preferences → Get Extensions → Install from 
 
 These tools use the shape and connectivity available in the import. Where a desired boundary crosses a coarse triangle, set **Target Edge** when preparing the copy, then **Ctrl-click** to mark a single face. **Ctrl-Shift-click** erases a single face.
 
+For separately exported surfaces, import the closed stock and the aligned open surface mesh into Blender. Select the closed stock, then choose the other object under **Prepare Solid → Separate Surface Mesh**. A single surface mesh can contain multiple disconnected patches. The preview shows these sheets in amber. Generation thickens them inward by **Solid Depth**, unions them with the lattice, and trims the result to the original stock.
+
+For a colored import, use **Prepare Solid → Imported Surface Color**. Select the assigned **Material** or choose **Paint Color**, a color attribute, and the RGB color to keep. Use **Add Imported Marks** to add matching faces to the orange marks. These marks use **Solid Depth** and can be edited with the face picker. Paint can be stored on faces, points, or corners of the imported mesh.
+
 ## 2. Choose the lattice and how it follows the solid
 
 Select the **Lattice** step and choose a lattice. Cubic, Body-Centered Cubic and Octet use a regular grid. **Grid Placement** exposes their axis pitch, offset, and rotation. A zero pitch override takes its value from **Cell Size**. Voronoi and Gyroid use their own placement and leave the Grid control disabled.
