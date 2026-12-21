@@ -5,7 +5,7 @@ from math import ceil, prod
 import numpy as np
 from mathutils import Vector
 
-from .gyroid import _trig
+from .gyroid import sample_sheet_field
 from .volume import _extract_surface
 
 
@@ -91,7 +91,8 @@ def _clip_surface(stock, vertices, faces):
 def preview_gyroid(gyroid):
     """Return a coarse clipped center sheet as stock-space vertices and triangles."""
     stock = gyroid.stock
-    step = max(gyroid.period / _SAMPLES_PER_PERIOD, (prod(stock.size) / _MAX_SAMPLES) ** (1.0 / 3.0))
+    samples = _SAMPLES_PER_PERIOD if gyroid.cell == "GYROID" else 10.0
+    step = max(gyroid.period / samples, (prod(stock.size) / _MAX_SAMPLES) ** (1.0 / 3.0))
     origin = np.asarray(stock.low, dtype=np.float32)
     counts = tuple(ceil(span / step) + 1 for span in stock.size)
     while prod(counts) > _MAX_SAMPLES:
@@ -99,12 +100,7 @@ def preview_gyroid(gyroid):
         counts = tuple(ceil(span / step) + 1 for span in stock.size)
     coords = tuple(start + step * np.arange(n, dtype=np.float32)
                    for start, n in zip(origin, counts))
-    (sx, cx), (sy, cy), (sz, cz) = tuple(
-        tuple(value.reshape(tuple(-1 if index == axis else 1 for index in range(3)))
-              for value in pair)
-        for axis, pair in enumerate(_trig(gyroid, coords))
-    )
-    field = sx * cy + sy * cz + sz * cx
+    field = sample_sheet_field(gyroid, coords, preview=True)
     if field.min() >= 0.0 or field.max() < 0.0:
         return np.empty((0, 3), dtype=np.float32), np.empty((0, 3), dtype=np.int32)
     epsilon = 1e-5

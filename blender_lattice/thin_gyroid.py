@@ -1,10 +1,11 @@
-"""Build a thin shell from a sampled gyroid middle surface."""
+"""Build a thin shell from a sampled lattice middle surface."""
 
 from math import ceil, prod, sqrt
 
 import numpy as np
 
-from .gyroid import _MAX_FIELD_SAMPLES, _MAX_FIELD_TRIANGLES, _trig
+from .gyroid import _MAX_FIELD_SAMPLES, _MAX_FIELD_TRIANGLES
+from .surface_fields import angles, broadcast_axes, center_value, half_wall, physical_gradient
 from .volume import VolumeBudgetError, _extract_surface, _mixed_cubes
 
 
@@ -19,15 +20,13 @@ def _center_mesh(gyroid, spacing):
     dimensions = tuple(ceil((high - low) / spacing) + 1 for low, high in zip(origin, upper))
     if prod(dimensions) > _MAX_FIELD_SAMPLES:
         raise VolumeBudgetError(
-            "The gyroid middle surface exceeds the sampling budget. "
+            "The lattice middle surface exceeds the sampling budget. "
             "Increase the sampling step or period."
         )
 
     coordinates = tuple((low + spacing * np.arange(count)).astype(np.float32)
                         for low, count in zip(origin, dimensions))
-    (sx, cx), (sy, cy), (sz, cz) = _trig(gyroid, coordinates)
-    field = sx[:, None, None] * cy[None, :, None] + sy[None, :, None] * cz[None, None, :]
-    field += sz[None, None, :] * cx[:, None, None]
+    field = center_value(gyroid, *angles(gyroid, broadcast_axes(coordinates)))
 
     # Avoid degenerate triangles when a grid sample is too close to zero.
     epsilon = 0.001
@@ -105,13 +104,10 @@ def _cut_middle(vertices, faces, inside):
 
 
 def _offsets(gyroid, vertices):
-    (sx, cx), (sy, cy), (sz, cz) = _trig(gyroid, vertices.T)
-    gradient = np.column_stack((
-        cx * cy - sx * sz,
-        cy * cz - sx * sy,
-        cz * cx - sy * sz,
-    ))
-    return gradient * (0.5 * gyroid.wall / np.linalg.norm(gradient, axis=1))[:, None]
+    phases = angles(gyroid, vertices.T)
+    directions = np.column_stack(physical_gradient(gyroid, phases))
+    lengths = np.maximum(np.linalg.norm(directions, axis=1), 1e-8)
+    return directions * (half_wall(gyroid, phases) / lengths)[:, None]
 
 
 def _boundary_edges(faces, count):
@@ -124,14 +120,14 @@ def _boundary_edges(faces, count):
 
 
 def mesh_thin_gyroid(gyroid):
-    """Return a closed gyroid wall with thickness independent of sample spacing."""
+    """Return a closed lattice wall with thickness independent of sample spacing."""
     vertices, middle = _center_mesh(gyroid, gyroid.voxel)
     if len(middle) > _MAX_FIELD_TRIANGLES // 2:
-        raise VolumeBudgetError("The gyroid wall exceeds the triangle budget. Increase the sampling step or period.")
+        raise VolumeBudgetError("The lattice wall exceeds the triangle budget. Increase the sampling step or period.")
     count = len(vertices)
     start, end = _boundary_edges(middle, count)
     if 2 * (len(middle) + len(start)) > _MAX_FIELD_TRIANGLES:
-        raise VolumeBudgetError("The capped gyroid wall exceeds the triangle budget. Increase the sampling step or period.")
+        raise VolumeBudgetError("The capped lattice wall exceeds the triangle budget. Increase the sampling step or period.")
     delta = _offsets(gyroid, vertices)
     faces = np.concatenate((
         middle,

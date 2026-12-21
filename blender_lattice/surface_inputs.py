@@ -1,11 +1,12 @@
 """Read independently imported surface sheets in the solid's millimeter frame."""
 
 from dataclasses import dataclass
-from math import isfinite
+from math import isclose, isfinite
 
 import bmesh
 
 
+MILLIMETER_UNIT_SCALE = 0.001
 _WELD_DISTANCE_MM = 0.0001
 
 
@@ -51,6 +52,10 @@ def _orient_components(mesh):
         yield tuple(flips)
 
 
+def _alignment_tolerance(diagonal_mm):
+    return min(0.35, max(0.05, 0.002 * diagonal_mm))
+
+
 def read_surface_patch(context, stock, patch_object):
     """Read a separate surface mesh and orient its patches against the solid.
 
@@ -61,7 +66,13 @@ def read_surface_patch(context, stock, patch_object):
         raise ValueError("Choose a separate mesh object for the imported solid surfaces.")
     patch = patch_object.evaluated_get(context.evaluated_depsgraph_get())
     transform = stock.to_world.inverted() @ patch.matrix_world
-    tolerance = min(0.35, max(0.05, 0.002 * stock.size.length))
+    diagonal = stock.size.length
+    tolerance = _alignment_tolerance(diagonal)
+    mm_per_unit = context.scene.unit_settings.scale_length / MILLIMETER_UNIT_SCALE
+    alternate_tolerance = tolerance
+    if mm_per_unit > 1.0 and not isclose(mm_per_unit, 1.0, rel_tol=1e-6):
+        # Compare the millimeter-import interpretation in the existing BVH frame.
+        alternate_tolerance = _alignment_tolerance(diagonal / mm_per_unit) * mm_per_unit
 
     mesh = bmesh.new()
     try:
@@ -86,6 +97,8 @@ def read_surface_patch(context, stock, patch_object):
         def stock_normal(point):
             nonlocal max_gap
             _, normal, _, distance = stock.tree.find_nearest(point, tolerance)
+            if normal is None and alternate_tolerance > tolerance:
+                _, normal, _, distance = stock.tree.find_nearest(point, alternate_tolerance)
             if normal is None:
                 raise ValueError(
                     f"The imported surfaces must align with the solid within {tolerance:.2f} mm."
@@ -115,6 +128,12 @@ def read_surface_patch(context, stock, patch_object):
             if score < 0.0:
                 for face in component:
                     face.normal_flip()
+
+        if max_gap > tolerance:
+            raise ValueError(
+                f"The surfaces fit within {max_gap / mm_per_unit:.3g} mm at 1 Blender unit per mm. "
+                "For millimeter imports, click Use Millimeter Coordinates under Preview and Generate."
+            )
 
         mesh.verts.index_update()
         return SurfacePatch(

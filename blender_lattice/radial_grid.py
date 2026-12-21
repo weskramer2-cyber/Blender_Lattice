@@ -1,14 +1,16 @@
 """Map a rectilinear unit cell into an open or closed curved shell."""
 
-from math import ceil, cos, radians, sin, tau
+from math import cos, radians, sin, tau
 from statistics import median
 
 from mathutils import Vector
 import numpy as np
 
+from .cell_domain import FIT, placement_settings, resolve_grid
+from .shell_grid import RayShellGrid, reference_span, shell_spans
+
 
 _AXES = {"X": 0, "Y": 1, "Z": 2}
-_EPS_MM = 0.0001
 
 
 def fit_radial_center(vertices, triangles, axial, transverse):
@@ -41,15 +43,11 @@ def fit_radial_center(vertices, triangles, axial, transverse):
     return planar_center + center
 
 
-class RadialGrid:
+class RadialGrid(RayShellGrid):
     """Map normalized thickness between two radial intersections of stock."""
 
-    axis = 0
     angle_axis = 1
     axial_axis = 2
-    planar = (angle_axis, axial_axis)
-    contour = True
-    flow = None
     radial = True
     labels = ("R", "Arc", "Axial")
 
@@ -106,11 +104,13 @@ class RadialGrid:
         arc_length = angular_span * self.reference_radius
         spans = (radial_span, arc_length, self.axial_span)
         pitches = tuple(value or settings.cell_size_mm for value in settings.radial_pitch_mm)
-        counts = [max(1, ceil(span / pitch)) for span, pitch in zip(spans, pitches)]
-        if self.closed_arc:
-            counts[self.angle_axis] = max(4, counts[self.angle_axis])
-        self.pitch = tuple(span / count for span, count in zip(spans, counts))
-        self.angle_step = angular_span / counts[self.angle_axis]
+        counts, self.pitch = resolve_grid(spans, pitches, settings,
+                                          closed_axis=self.angle_axis if self.closed_arc else None)
+        counts = list(counts)
+        modes, _ = placement_settings(settings)
+        self.depth_cells = counts[self.axis] if modes[self.axis] == FIT else radial_span / self.pitch[self.axis]
+        self.axial_fixed = modes[self.axial_axis] != FIT
+        self.angle_step = self.pitch[self.angle_axis] / self.reference_radius
         if self.closed_arc:
             start += settings.grid_spin
         else:
@@ -131,29 +131,7 @@ class RadialGrid:
 
     def _spans(self, angle, z):
         origin, direction = self._ray(angle, z)
-        spans = []
-        inner = None
-        traveled = _EPS_MM
-        while traveled < self.max_radius:
-            _, normal, _, distance = self.stock.tree.ray_cast(
-                origin + direction * traveled, direction, self.max_radius - traveled,
-            )
-            if distance is None:
-                break
-            hit = traveled + distance
-            sign = normal.dot(direction)
-            if sign < -1e-5:
-                inner = hit
-            elif sign > 1e-5:
-                if inner is None:
-                    if not spans:
-                        # This ray began in material. Radial cells require an inner skin.
-                        return ()
-                elif hit - inner > 4.0 * _EPS_MM:
-                    spans.append((inner, hit))
-                inner = None
-            traveled = hit + _EPS_MM
-        return spans
+        return shell_spans(self.stock, origin, direction, self.max_radius)
 
     def column(self, angle, z):
         """Return one contiguous radial material span, or None at a gap."""
@@ -162,13 +140,7 @@ class RadialGrid:
             angle = 0.0
         key = (round(angle, 8), round(z, 6))
         if key not in self.rays:
-            spans = self._spans(angle, z)
-            self.rays[key] = (
-                min(spans, key=lambda span: (
-                    abs((span[0] + span[1]) * 0.5 - self.reference_radius), span[0] - span[1],
-                ))
-                if spans else None
-            )
+            self.rays[key] = reference_span(self._spans(angle, z), self.reference_radius)
         return self.rays[key]
 
     def map(self, point):
@@ -176,23 +148,13 @@ class RadialGrid:
         z = self.axial_start + self.pitch[self.axial_axis] * point[self.axial_axis]
         # Avoid shooting exactly along a stock cap, where the ray is coplanar.
         nudge = min(0.001, self.axial_span * 1e-5)
-        z = max(self.axial_start + nudge, min(z, self.axial_start + self.axial_span - nudge))
-        interval = self.column(angle, z)
+        sample_z = max(self.axial_start + nudge, min(z, self.axial_start + self.axial_span - nudge))
+        interval = self.column(angle, sample_z)
         if interval is None:
             return None
         inner, outer = interval
         inset = min(self.inset, 0.22 * (outer - inner))
-        fraction = point[self.axis] / self.counts[self.axis]
+        fraction = point[self.axis] / self.depth_cells
         radius = inner + inset + fraction * (outer - inner - 2.0 * inset)
-        origin, direction = self._ray(angle, z)
+        origin, direction = self._ray(angle, z if self.axial_fixed else sample_z)
         return origin + direction * radius
-
-    def trim_end(self, inside, outside, mapped_inside):
-        for _ in range(8):
-            mid = tuple((a + b) * 0.5 for a, b in zip(inside, outside))
-            mapped = self.map(mid)
-            if mapped is None:
-                outside = mid
-            else:
-                inside, mapped_inside = mid, mapped
-        return mapped_inside

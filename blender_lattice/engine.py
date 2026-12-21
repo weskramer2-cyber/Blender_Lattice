@@ -13,10 +13,13 @@ from mathutils.bvhtree import BVHTree
 
 from .cartesian_net import projected_net_paths, projection_step
 from .feature_edges import marked_edge_vertices
-from .graph import iter_lattice, iter_surface_net
+from .graph import cell_complexity, iter_lattice, iter_surface_net
+from .cell_library import CELL_LABELS, SHEET_CELLS
+from .cell_domain import FIT, resolve_grid, placement_settings
 from .gyroid import mesh_gyroid, prepare_gyroid
 from .normal_flow import NormalFlow
 from .radial_grid import RadialGrid
+from .spherical_grid import SphericalGrid
 from .native_volume import beam_volume, supports_sparse_volume
 from .solid_faces import preserved_face_indices
 from .surface_inputs import read_surface_patch
@@ -98,7 +101,7 @@ class Stock:
             self.surface_patch = read_surface_patch(context, self, patch)
 
         self.weights = None
-        if settings.cell != "GYROID" and settings.thickness_mode == "WEIGHT":
+        if settings.cell not in SHEET_CELLS and settings.thickness_mode == "WEIGHT":
             group = source.vertex_groups.get(settings.weight_group)
             if group is None:
                 raise ValueError("Choose a vertex group for the thickness field.")
@@ -133,7 +136,7 @@ class Grid:
         self.planar = tuple(axis for axis in range(3) if axis != self.axis)
         self.direction = Vector(tuple(float(axis == self.axis) for axis in range(3)))
         self.contour = settings.mapping in {"CONTOUR", "NORMAL_FLOW"}
-        self.radial = self.closed_arc = False
+        self.radial = self.ray_projected = self.closed_arc = False
         self.flow = NormalFlow(stock, self.direction) if settings.mapping == "NORMAL_FLOW" else None
         self.normal_alignment = settings.normal_alignment
         self.rays = {}
@@ -166,8 +169,11 @@ class Grid:
                 raise ValueError("No pad thickness was found on this depth axis. Try Cartesian or another axis.")
             self.spans[self.axis] = median(depths)
 
-        counts = [max(1, ceil(span / pitch)) for span, pitch in zip(self.spans, pitches)]
-        self.pitch = tuple(span / count for span, count in zip(self.spans, counts))
+        counts, self.pitch = resolve_grid(self.spans, pitches, settings)
+        counts = list(counts)
+        modes, _ = placement_settings(settings)
+        self.depth_cells = (counts[self.axis] if modes[self.axis] == FIT
+                            else self.spans[self.axis] / self.pitch[self.axis])
         offset = inverse @ offset
         for axis in self.planar if self.contour else range(3):
             phase = offset[axis] % self.pitch[axis]
@@ -219,9 +225,14 @@ class Grid:
             interval = self.column(*(mapped[axis] for axis in self.planar))
             if interval is None:
                 return None
-            fraction = point[self.axis] / self.counts[self.axis]
+            fraction = point[self.axis] / self.depth_cells
             if self.flow:
-                return interval.map(fraction, min(self.inset, 0.22 * interval.span))
+                inset = min(self.inset, 0.22 * interval.span)
+                if fraction <= 1.0:
+                    return interval.map(fraction, inset)
+                end = interval.map(1.0, inset)
+                tangent = end - interval.map(0.999, inset)
+                return end + tangent * ((fraction - 1.0) / 0.001)
             front, back = interval
             inset = min(self.inset, 0.22 * (back - front))
             mapped[self.axis] = front + inset + fraction * (back - front - 2.0 * inset)
@@ -265,7 +276,7 @@ class VoronoiDomain:
 
 
 def surface_net_enabled(settings):
-    if settings.cell == "GYROID":
+    if settings.cell in SHEET_CELLS:
         return False
     if settings.cell == "VORONOI" or settings.mapping == "CARTESIAN":
         return settings.cartesian_surface_net
@@ -288,13 +299,15 @@ def effective_voxel(settings, include_edges=False):
 def _make_grid(stock, settings):
     if settings.mapping == "RADIAL":
         grid = RadialGrid(stock, settings)
+    elif settings.mapping == "SPHERICAL":
+        grid = SphericalGrid(stock, settings)
     else:
         pitches = tuple(value or settings.cell_size_mm for value in settings.grid_pitch_mm)
         offset = Vector(settings.grid_offset_mm)
         rotation = Matrix.Rotation(settings.grid_spin, 3, settings.depth_axis)
         grid = Grid(stock, settings, pitches, offset, rotation)
     if prod(grid.counts) > _MAX_CELLS:
-        raise ValueError("The grid exceeds 12,000 cells. Increase Cell Size or an axis pitch.")
+        raise ValueError("The grid exceeds 12,000 cells. Increase the axis pitch or decrease the repeat count.")
     return grid
 
 
@@ -340,7 +353,7 @@ def _graph_paths(grid, points, edges):
 def guide_paths(grid, settings):
     points, edges = iter_lattice("CUBIC", grid.counts)
     paths = (
-        (start, end, "depth" if (grid.flow or grid.radial) and start[grid.axis] != end[grid.axis] else "grid")
+        (start, end, "depth" if (grid.flow or grid.ray_projected) and start[grid.axis] != end[grid.axis] else "grid")
         for start, end in _graph_paths(grid, points, edges)
     )
     return mapped_paths(grid, paths, settings)
@@ -350,11 +363,14 @@ def _beam_paths(stock, grid, settings):
     if settings.cell == "VORONOI":
         points, edges = iter_voronoi(grid.counts, settings.voronoi_seed, spacing=grid.pitch)
     else:
-        points, edges = iter_lattice(settings.cell, grid.counts)
+        points, edges = iter_lattice(settings.cell, grid.counts, settings=settings)
     paths = dict.fromkeys(_graph_paths(grid, points, edges), "beams")
     use_net = surface_net_enabled(settings)
     if grid.contour and use_net:
-        points, edges = iter_surface_net(settings.cell, grid.counts, grid.axis)
+        wrap_axis = grid.angle_axis if grid.closed_arc else None
+        points, edges = iter_surface_net(
+            settings.cell, grid.counts, grid.axis, wrap_axis=wrap_axis, settings=settings,
+        )
         for pair in _graph_paths(grid, points, edges):
             paths[pair] = "net"
 
@@ -415,11 +431,13 @@ def _check_auto_preview(grid, settings):
         if cells > 650:
             raise PreviewDeferred("Large Voronoi preview. Click Update Preview.")
         return
-    chords_per_cell = {"CUBIC": 4, "BCC": 9, "OCTET": 24}[settings.cell]
+    chords_per_cell, footprints_per_cell = cell_complexity(settings.cell)
     subdivisions = 6 if grid.contour else 1
     if grid.flow:
-        # BCC and Octet beams span at most half a cell along each axis.
-        edge_span = 1.0 if settings.cell == "CUBIC" else 0.5
+        edge_span = 0.5 if settings.cell in {"BCC", "OCTET", "KELVIN", "PYRAMID"} else 1.0
+        # Kelvin struts span a quarter cell. Its net bridges span half a cell.
+        if settings.cell == "KELVIN" and not settings.surface_net:
+            edge_span = 0.25
         pitch_u, pitch_v = (grid.pitch[axis] for axis in grid.planar)
         planar_ratio = max(pitch_u, pitch_v) / min(pitch_u, pitch_v)
         subdivisions = ceil(edge_span * max(8.0, 6.0 * planar_ratio))
@@ -429,7 +447,6 @@ def _check_auto_preview(grid, settings):
     if cells * chords_per_cell * subdivisions > limit:
         raise PreviewDeferred("Large grid preview. Click Update Preview.")
     if not grid.contour and settings.cartesian_surface_net:
-        footprints_per_cell = {"CUBIC": 2, "BCC": 4, "OCTET": 8}[settings.cell]
         footprint_cells = prod(grid.counts[axis] for axis in grid.planar)
         span = hypot(*(grid.pitch[axis] for axis in grid.planar))
         samples = ceil(span / projection_step(grid, 0.5 * settings.net_diameter_mm))
@@ -447,7 +464,7 @@ def prepare_lattice(context, source, settings, automatic=False):
     stock = Stock(context, source, settings)
     use_edges = settings.use_edge_beams and bool(stock.feature_edges)
     gyroid = None
-    if settings.cell == "GYROID":
+    if settings.cell in SHEET_CELLS:
         grid = None
         gyroid = prepare_gyroid(stock, settings)
         voxel = gyroid.voxel
@@ -599,7 +616,8 @@ def _gyroid_geometry(gyroid, beams):
     if gyroid.automatic_sampling:
         # Trade some surface detail for fewer triangles while keeping at least
         # six samples per period and applying exactly the same wall offset.
-        steps += tuple(gyroid.period / samples for samples in (7.25, 6.67, 6.0))
+        sample_counts = (7.25, 6.67, 6.0) if gyroid.cell == "GYROID" else (10.5, 9.2, 8.0)
+        steps += tuple(gyroid.period / samples for samples in sample_counts)
     for step in steps:
         try:
             vertices, faces = mesh_thin_gyroid(replace(gyroid, voxel=step))
@@ -609,11 +627,11 @@ def _gyroid_geometry(gyroid, beams):
 
     if gyroid.automatic_sampling:
         raise VolumeBudgetError(
-            "The gyroid exceeds the mesh budget at automatic sampling. "
+            "The surface lattice exceeds the mesh budget at automatic sampling. "
             "Increase Period or set a larger Sampling Step in Mesh Output."
         )
     raise VolumeBudgetError(
-        f"The gyroid exceeds the mesh budget at {gyroid.voxel:.3g} mm. "
+        f"The surface lattice exceeds the mesh budget at {gyroid.voxel:.3g} mm. "
         "Increase Sampling Step or set it to 0 for automatic sampling."
     )
 
@@ -728,7 +746,7 @@ def build_lattice_steps(context, source, settings):
         yield 0.96, "Finishing the mesh…"
         # Bake physical scale into mesh coordinates, leaving result transforms at unit scale.
         result_mesh.transform(Matrix.Scale(1.0 / scene_scale, 4))
-        result = bpy.data.objects.new(f"{source.name} · {settings.cell.title()} Lattice", result_mesh)
+        result = bpy.data.objects.new(f"{source.name} · {CELL_LABELS[settings.cell]} Lattice", result_mesh)
         result.matrix_world = stock.to_world @ Matrix.Scale(scene_scale, 4)
         if settings.smooth_shading:
             result_mesh.polygons.foreach_set("use_smooth", np.ones(len(result_mesh.polygons), dtype=np.bool_))

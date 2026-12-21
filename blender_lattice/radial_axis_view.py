@@ -9,6 +9,7 @@ from bpy.app.handlers import persistent
 from gpu_extras.batch import batch_for_shader
 from mathutils import Vector
 
+from .cell_library import GRID_CELLS
 from .engine import stock_mm_frame
 from .radial_grid import fit_radial_center
 
@@ -63,7 +64,7 @@ def frame(context):
 
     settings = context.scene.lattice_settings
     if (not settings.radial_edit_axis or settings.mapping != "RADIAL" or settings.workflow_step != "LATTICE"
-            or settings.cell in {"VORONOI", "GYROID"} or context.mode != "OBJECT"):
+            or settings.cell not in GRID_CELLS or context.mode != "OBJECT"):
         return None
     source = _source(context.active_object)
     if source is None:

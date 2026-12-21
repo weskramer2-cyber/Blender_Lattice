@@ -11,6 +11,8 @@ from bpy.app.handlers import persistent
 from gpu_extras.batch import batch_for_shader
 
 from . import jobs
+from .cell_domain import MODE_PROPERTIES
+from .cell_library import GRID_CELLS, SHEET_CELLS
 from .engine import guide_paths, prepare_lattice
 from .feature_edges import marked_edge_vertices
 from .gyroid_preview import preview_gyroid
@@ -61,6 +63,7 @@ class Preview:
     source_id: int
     mesh_id: int
     signature: tuple
+    unit_scale: float
     counts: tuple
     labels: tuple
     voxel: float
@@ -70,9 +73,11 @@ class Preview:
     triangle_range: tuple
     method: str
     geometries: dict
+    pitches: tuple = ()
     patch_key: tuple | None = None
     patch_faces: int = 0
     radial_center: tuple | None = None
+    spherical_center: tuple | None = None
     tpms_faces: np.ndarray | None = None
     dirty: bool = False
     batches: dict = field(default_factory=dict)
@@ -83,6 +88,7 @@ class Preparation:
     scene_id: int
     source_id: int
     mesh_id: int
+    unit_scale: float
     solid_faces: int
     edge_count: int
     geometries: dict
@@ -91,21 +97,34 @@ class Preparation:
     batches: dict = field(default_factory=dict)
 
 
+def _cell_signature(settings):
+    return (settings.cell_orientation, tuple(settings.cell_crop_min), tuple(settings.cell_crop_max),
+            tuple(settings.cell_crop_fit), tuple(getattr(settings, key) for key in MODE_PROPERTIES),
+            tuple(settings.axis_repeat_count))
+
+
 def _signature(settings):
-    if settings.cell == "GYROID":
-        return tuple(getattr(settings, key) for key in _TPMS_SETTINGS)
+    if settings.cell in SHEET_CELLS:
+        extra = (tuple(settings.schwartz_weights),) if settings.cell == "SCHWARTZ" else ()
+        return (*(getattr(settings, key) for key in _TPMS_SETTINGS), *extra,
+                tuple(settings.grid_pitch_mm), *_cell_signature(settings))
     if settings.cell == "VORONOI":
         ignored = _VORONOI_IGNORED_SETTINGS
         if not settings.cartesian_surface_net:
             ignored = ignored | {"depth_axis", "net_diameter_mm"}
         return tuple(getattr(settings, key) for key in _SETTINGS if key not in ignored)
-    return (
-        *(getattr(settings, key) for key in _SETTINGS),
-        tuple(settings.grid_pitch_mm),
-        tuple(settings.grid_offset_mm),
-        *((settings.radial_axis, tuple(settings.radial_offset_mm), tuple(settings.radial_pitch_mm))
-          if settings.mapping == "RADIAL" else ()),
-    )
+    extra = ()
+    if settings.cell == "XYZ_CROSS":
+        extra = (settings.xyz_node_ratio,)
+    elif settings.cell == "TWISTED_SQUARE":
+        extra = (settings.twisted_square_ratio, settings.twisted_square_rotation, settings.twisted_square_stretch)
+    if settings.mapping == "RADIAL":
+        placement = (settings.radial_axis, tuple(settings.radial_offset_mm), tuple(settings.radial_pitch_mm))
+    elif settings.mapping == "SPHERICAL":
+        placement = (settings.spherical_pole, tuple(settings.spherical_offset_mm), tuple(settings.spherical_pitch_mm))
+    else:
+        placement = (tuple(settings.grid_pitch_mm), tuple(settings.grid_offset_mm))
+    return (*(getattr(settings, key) for key in _SETTINGS), *extra, *placement, *_cell_signature(settings))
 
 
 def _redraw(context):
@@ -145,14 +164,20 @@ def _patch_key(source):
 def preview_state(context, source):
     state = _PREVIEW
     if _same_source(state, context, source):
-        stale = state.dirty or state.signature != _signature(context.scene.lattice_settings)
-        return state, stale or state.patch_key != _patch_key(source)
+        stale = (
+            state.dirty or state.signature != _signature(context.scene.lattice_settings)
+            or state.unit_scale != context.scene.unit_settings.scale_length
+            or state.patch_key != _patch_key(source)
+        )
+        return state, stale
     return None, False
 
 
 def preparation_state(context, source):
     state = _PREPARATION
-    if _same_source(state, context, source) and state.patch_key == _patch_key(source):
+    if (_same_source(state, context, source)
+            and state.unit_scale == context.scene.unit_settings.scale_length
+            and state.patch_key == _patch_key(source)):
         return state
     return None
 
@@ -165,7 +190,10 @@ def _source(active):
 
 
 def _request_key(context, source, settings):
-    base = (context.scene.as_pointer(), source.as_pointer(), settings.workflow_step, _CHANGE_SERIAL, _patch_key(source))
+    base = (
+        context.scene.as_pointer(), source.as_pointer(), settings.workflow_step, _CHANGE_SERIAL,
+        _patch_key(source), context.scene.unit_settings.scale_length,
+    )
     if settings.workflow_step == "PREPARE":
         return (*base, settings.solid_weight_group, settings.solid_weight_threshold)
     return (*base, settings.auto_preview, *_signature(settings))
@@ -242,7 +270,6 @@ def _preview_inputs(context, source, settings):
         source.data.as_pointer(),
         tuple(tuple(row) for row in source.matrix_world),
         context.mode,
-        context.scene.unit_settings.scale_length,
     )
 
 
@@ -303,7 +330,7 @@ def _build_preview_steps(context, source, settings, automatic, expected):
     # Revealing a hidden source for evaluation can itself update the depsgraph.
     expected = _preview_inputs(context, source, settings)
     if plan.gyroid is not None:
-        stage = "Sampling the gyroid surface"
+        stage = "Sampling the lattice surface"
     elif settings.preview_mode == "GRID" and settings.cell != "VORONOI":
         stage = "Building grid guides"
     else:
@@ -319,12 +346,12 @@ def _build_preview_steps(context, source, settings, automatic, expected):
         vertices, tpms_faces = preview_gyroid(plan.gyroid)
         geometries["tpms"] = _world_array(vertices, stock.to_world)
 
-    if settings.preview_mode == "GRID" and settings.cell not in {"VORONOI", "GYROID"}:
+    if settings.preview_mode == "GRID" and settings.cell in GRID_CELLS:
         guides = {"grid": []}
-        if plan.grid.flow or plan.grid.radial:
+        if plan.grid.flow or plan.grid.ray_projected:
             guides["depth"] = []
         for a, b, kind in guide_paths(plan.grid, settings):
-            lines = _clip_line(stock, a, b) if plan.grid.radial else ((a, b),)
+            lines = _clip_line(stock, a, b) if plan.grid.ray_projected else ((a, b),)
             for line in lines:
                 guides[kind].extend(line)
         geometries = {kind: _world_array(points, stock.to_world) for kind, points in guides.items()}
@@ -363,9 +390,10 @@ def _build_preview_steps(context, source, settings, automatic, expected):
     triangles, method = _estimate(plan, settings)
     _PREVIEW = Preview(
         scene_id=context.scene.as_pointer(), source_id=source.as_pointer(), mesh_id=source.data.as_pointer(),
-        signature=_signature(settings),
-        counts=plan.grid.counts if plan.grid else (),
-        labels=plan.grid.labels if plan.grid else (),
+        signature=_signature(settings), unit_scale=context.scene.unit_settings.scale_length,
+        counts=plan.grid.counts if plan.grid else plan.gyroid.counts,
+        labels=plan.grid.labels if plan.grid else ("X", "Y", "Z"),
+        pitches=() if settings.cell == "VORONOI" else (plan.grid or plan.gyroid).pitch,
         voxel=plan.voxel,
         segments=len(plan.beams), solid_faces=len(stock.preserved) if settings.preserve_depth_mm > 0 else 0,
         edge_count=len(plan.beams) - plan.feature_start,
@@ -374,7 +402,10 @@ def _build_preview_steps(context, source, settings, automatic, expected):
         patch_faces=len(stock.surface_patch.faces) if stock.surface_patch is not None else 0,
         radial_center=(
             tuple(plan.grid.center[index] for index in plan.grid.transverse)
-            if plan.grid is not None and plan.grid.radial else None
+            if settings.cell in GRID_CELLS and settings.mapping == "RADIAL" else None
+        ),
+        spherical_center=(
+            tuple(plan.grid.center) if settings.cell in GRID_CELLS and settings.mapping == "SPHERICAL" else None
         ),
     )
     _LAST_REQUEST = _request_key(context, source, settings)
@@ -440,8 +471,8 @@ def update_preparation(context, source, settings):
         )
         patch_faces = len(sheet.polygons)
     _PREPARATION = Preparation(
-        context.scene.as_pointer(), source.as_pointer(), mesh.as_pointer(), len(preserved), len(edge_ids),
-        geometries, patch_key=_patch_key(source), patch_faces=patch_faces,
+        context.scene.as_pointer(), source.as_pointer(), mesh.as_pointer(), context.scene.unit_settings.scale_length,
+        len(preserved), len(edge_ids), geometries, patch_key=_patch_key(source), patch_faces=patch_faces,
     )
     _ensure_draw_handler()
     _redraw(context)

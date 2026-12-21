@@ -209,9 +209,9 @@ def check_shell(context, settings):
           f"and a closed {len(result.data.polygons):,}-face bake", flush=True)
 
 
-def check_ring(context, settings):
+def check_ring(context, settings, cell):
     source = make_shell(context, full_ring=True)
-    configure(settings, "CUBIC", 14.0)
+    configure(settings, cell, 14.0)
     settings.surface_net = True
     settings.net_diameter_mm = 2.0
     settings.preserve_depth_mm = 0.0
@@ -227,7 +227,29 @@ def check_ring(context, settings):
     segments = {tuple(sorted(tuple(round(float(value), 4) for value in point)
                              for point in beam[:2])) for beam in plan.beams}
     assert len(segments) == len(plan.beams), "The joined seam added duplicate material chords"
-    print("PASS complete tube has a joined arc seam with unique beam and net chords", flush=True)
+    print(f"PASS {cell} tube has a joined arc seam with unique beam and net chords", flush=True)
+    if cell == "KELVIN":
+        net = [(plan.beams[i][0], plan.beams[i][1]) for i in plan.net_segments]
+        for depth in (0, grid.counts[0]):
+            for angle in (1, grid.counts[1]):
+                # The gap between neighboring diamond tips crosses the midpoint
+                # between angular cells, including across the closed seam.
+                point = grid.map((depth, angle, axial + 0.5))
+                assert point is not None
+                for start, end in net:
+                    direction = end - start
+                    fraction = (point - start).dot(direction) / direction.length_squared
+                    if 0.0 <= fraction <= 1.0 and (point - start.lerp(end, fraction)).length < 0.05:
+                        break
+                else:
+                    raise AssertionError(f"No Kelvin bridge on radial surface {depth} at angular cell {angle}")
+        settings.preview_mode = "BEAMS"
+        preview = update_preview(context, source, settings, automatic=True)
+        assert preview.geometries["beams"].size and preview.geometries["net"].size
+        assert bpy.ops.lattice.generate() == {"FINISHED"}
+        result = context.active_object
+        assert result.get("lattice_source_object") == source and result["lattice_cell"] == cell
+        print(f"PASS Kelvin radial preview and closed bake ({len(result.data.polygons):,} faces)", flush=True)
 
 
 def load_thigh(context, path):
@@ -280,7 +302,8 @@ def main():
         context.scene.unit_settings.scale_length = 1.0
         settings = context.scene.lattice_settings
         check_shell(context, settings)
-        check_ring(context, settings)
+        check_ring(context, settings, "CUBIC")
+        check_ring(context, settings, "KELVIN")
         if len(args) > 1:
             check_thigh(context, settings, Path(args[1]))
     finally:

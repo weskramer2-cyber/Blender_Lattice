@@ -20,6 +20,8 @@ def repository_path():
 
 sys.path.insert(0, str(repository_path()))
 import blender_lattice
+from blender_lattice.graph import iter_lattice, iter_surface_net
+from blender_lattice.preview import preview_state
 
 
 def assert_closed(mesh, label):
@@ -222,6 +224,67 @@ def check_weighted_octet():
     print(f"PASS: weighted octet diagonals measured {thin:.2f} and {thick:.2f} mm")
 
 
+def check_kelvin():
+    points, edges = iter_lattice("KELVIN", (1, 1, 1))
+    assert (len(points), len(edges)) == (24, 36)
+    assert all(sum((a - b) ** 2 for a, b in zip(points[i], points[j])) == 0.125 for i, j in edges)
+
+    counts = (3, 2, 2)
+    points, edges = iter_lattice("KELVIN", counts)
+    degrees = [0] * len(points)
+    chords = set()
+    for i, j in edges:
+        degrees[i] += 1
+        degrees[j] += 1
+        chords.add(frozenset((points[i], points[j])))
+    assert len(chords) == len(edges)
+    interior = [degree for point, degree in zip(points, degrees)
+                if all(0 < coordinate < count for coordinate, count in zip(point, counts))]
+    assert interior and set(interior) == {4}
+    for axis, count in enumerate(counts):
+        net_points, net_edges = iter_surface_net("KELVIN", counts, axis)
+        assert set(net_points) == {point for point in points if point[axis] in (0, count)}
+        paths = {frozenset((net_points[i], net_points[j])) for i, j in net_edges}
+        bridges = paths - chords
+        u, v = (n for i, n in enumerate(counts) if i != axis)
+        assert len(paths & chords) == 2 * 4 * u * v
+        assert len(bridges) == 2 * ((u - 1) * v + u * (v - 1))
+        assert all(sorted(abs(a - b) for a, b in zip(*bridge)) == [0.0, 0.0, 0.5] for bridge in bridges)
+
+    open_points, open_edges = iter_surface_net("KELVIN", counts, 0)
+    wrap_points, wrap_edges = iter_surface_net("KELVIN", counts, 0, wrap_axis=1)
+    across_seam = {frozenset((wrap_points[i], wrap_points[j])) for i, j in wrap_edges}
+    across_seam -= {frozenset((open_points[i], open_points[j])) for i, j in open_edges}
+    assert across_seam == {
+        frozenset(((depth, counts[1] - 0.25, j + 0.5), (depth, counts[1] + 0.25, j + 0.5)))
+        for depth in (0, counts[0]) for j in range(counts[2])
+    }
+
+    bpy.ops.mesh.primitive_cube_add(size=0.036, location=(0.09, 0.08, 0.04))
+    context = bpy.context
+    source = context.active_object
+    settings = context.scene.lattice_settings
+    settings.workflow_step = "LATTICE"
+    settings.cell = "KELVIN"
+    settings.mapping = "CARTESIAN"
+    settings.cell_size_mm = 18.1
+    settings.thickness_mode = "UNIFORM"
+    settings.diameter_mm = 2.5
+    settings.preserve_depth_mm = 0.0
+    settings.cartesian_surface_net = True
+    settings.net_diameter_mm = 2.5
+    settings.preview_mode = "BEAMS"
+    assert bpy.ops.lattice.preview() == {"FINISHED"}
+    state, stale = preview_state(context, source)
+    assert not stale and state.geometries["beams"].size and state.geometries["net"].size
+
+    output = generate(source)
+    assert output["lattice_cell"] == "KELVIN"
+    _, faces = assert_closed(output.data, "Kelvin lattice")
+    assert_inside_rotated_box(output, source, 0.018)
+    print(f"PASS: Kelvin tiling, matching surface nodes, and closed Cartesian bake ({faces:,} faces)")
+
+
 def check_open_stock():
     bpy.ops.mesh.primitive_cube_add(size=0.036)
     source = bpy.context.view_layer.objects.active
@@ -257,6 +320,7 @@ def main():
         check_breastplate()
         check_transformed_box()
         check_weighted_octet()
+        check_kelvin()
         check_open_stock()
     finally:
         blender_lattice.unregister()

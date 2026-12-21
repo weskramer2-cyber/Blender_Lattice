@@ -1,11 +1,19 @@
-"""Sample a sheet gyroid in millimeter coordinates and extract its wall volume."""
+"""Sample periodic sheets in millimeter coordinates and extract their wall volume."""
 
 from dataclasses import dataclass
-from math import ceil, pi, prod
+from math import ceil, prod
+from types import SimpleNamespace
 
 import numpy as np
 from mathutils import Vector
 
+from .cell_domain import (
+    FIXED_PITCH, FULL_CROP, crop_box, fitted_crop_axes, orientation, placement_settings, resolve_grid,
+)
+from .surface_fields import (
+    broadcast_axes, cell_angles, cell_coordinates, center_value, crop_field,
+    half_wall, honeycomb_distance, physical_gradient, repeat_factors,
+)
 from .volume import VolumeBudgetError, _extract_surface, _rasterize
 
 
@@ -13,7 +21,6 @@ _MAX_FIELD_SAMPLES = 30_000_000
 _MAX_FIELD_TRIANGLES = 5_500_000
 _TILE_SAMPLES = 4
 _THIN_WALL_FRACTION = 0.12
-_PHASE = (0.173, 0.113, 0.237)
 
 
 
@@ -27,16 +34,41 @@ class GyroidPlan:
     triangle_range: tuple
     thin_wall: bool
     automatic_sampling: bool
+    cell: str = "GYROID"
+    schwartz_weights: tuple = (1.0, 1.0)
+    pitch: tuple = (1.0, 1.0, 1.0)
+    axis_periods: tuple = (1.0, 1.0, 1.0)
+    axes: tuple = (1, 2, 3)
+    crop: tuple = FULL_CROP
+    fitted_crop: tuple = (False, False, False)
+
+
+def sheet_repeats(settings):
+    axes = orientation(settings)
+    factors = repeat_factors(settings.cell)
+    factors = tuple(factors[abs(axis) - 1] for axis in axes)
+    natural = tuple(settings.tpms_period_mm * factor for factor in factors)
+    return axes, factors, natural
 
 
 def prepare_gyroid(stock, settings):
     """Plan a sheet gyroid independently of beam layout and grid settings."""
-    period = settings.tpms_period_mm
+    axes, factors, natural = sheet_repeats(settings)
+    modes, _ = placement_settings(settings)
+    requested = tuple((value or spacing) if mode == FIXED_PITCH else spacing
+                      for value, spacing, mode in zip(
+                          getattr(settings, "grid_pitch_mm", (0.0, 0.0, 0.0)), natural, modes))
+    counts, pitch = resolve_grid(stock.size, requested, settings, fitted=False)
+    axis_periods = tuple(value / factor for value, factor in zip(pitch, factors))
+    period = min(axis_periods)
+    window = crop_box(settings)
     wall = settings.tpms_wall_mm
-    thin_wall = wall <= _THIN_WALL_FRACTION * period
-    auto_step = period / 8.0 if thin_wall else min(wall / 2.4, period / 12.0)
+    cell = settings.cell
+    thin_wall = (cell != "HONEYCOMB" and window == FULL_CROP
+                 and wall <= _THIN_WALL_FRACTION * period)
+    samples = 8.0 if cell == "GYROID" else 12.0
+    auto_step = period / samples if thin_wall else min(wall / 2.4, period / 12.0)
     voxel = settings.voxel_size_mm or auto_step
-    counts = tuple(max(1, ceil(span / period)) for span in stock.size)
     triangles = np.asarray(stock.vertices, dtype=np.float64)[np.asarray(stock.triangles)]
     triangles -= np.asarray(stock.low, dtype=np.float64)
     a, b, c = triangles.transpose(1, 0, 2)
@@ -48,25 +80,55 @@ def prepare_gyroid(stock, settings):
     return GyroidPlan(
         stock, period, wall, voxel, counts, triangle_range, thin_wall,
         automatic_sampling=settings.voxel_size_mm == 0.0,
+        cell=cell,
+        schwartz_weights=tuple(settings.schwartz_weights) if cell == "SCHWARTZ" else (1.0, 1.0),
+        pitch=pitch, axis_periods=axis_periods, axes=axes, crop=window,
+        fitted_crop=fitted_crop_axes(settings, window),
     )
 
 
-def _trig(gyroid, coordinates):
-    angles = tuple(((values - low) / gyroid.period + phase) * (2.0 * pi)
-                   for values, low, phase in zip(coordinates, gyroid.stock.low, _PHASE))
-    return tuple((np.sin(angle), np.cos(angle)) for angle in angles)
+def _wall_distance(plan, coordinates):
+    if plan.cell == "HONEYCOMB":
+        return honeycomb_distance(plan, *coordinates)
+    value = center_value(plan, *coordinates)
+    dx, dy, dz = physical_gradient(plan, coordinates)
+    magnitude = np.sqrt(dx * dx + dy * dy + dz * dz)
+    # The first-order distance keeps the wall control in physical units.
+    return np.abs(value) / np.maximum(magnitude, 0.2 * np.pi / plan.period) - half_wall(plan, coordinates)
 
 
-def _wall_distance(gyroid, trig):
-    (sx, cx), (sy, cy), (sz, cz) = trig
-    value = sx * cy + sy * cz + sz * cx
-    dx = cx * cy - sx * sz
-    dy = cy * cz - sx * sy
-    dz = cz * cx - sy * sz
-    gradient = np.sqrt(dx * dx + dy * dy + dz * dz)
-    # The first-order distance gives the control approximately physical units.
-    # The gradient floor avoids a singularity away from the dividing surface.
-    return (gyroid.period / (2.0 * pi)) * np.abs(value) / np.maximum(gradient, 0.1) - 0.5 * gyroid.wall
+def sample_sheet_field(plan, coordinates, *, preview=False):
+    local = cell_coordinates(plan, broadcast_axes(coordinates))
+    phases = cell_angles(plan, local)
+    if not preview or plan.crop != FULL_CROP:
+        wall = _wall_distance(plan, phases)
+        return np.maximum(wall, crop_field(plan, local))
+    if plan.cell == "HONEYCOMB":
+        return honeycomb_distance(plan, *phases, preview=True).copy()
+    return center_value(plan, *phases)
+
+
+def sample_sheet_cell(settings):
+    """Low-resolution surface of exactly one full repeat in the grid frame."""
+    axes, factors, pitch = sheet_repeats(settings)
+    window = crop_box(settings)
+    plan = SimpleNamespace(
+        stock=SimpleNamespace(low=(0.0, 0.0, 0.0)), cell=settings.cell,
+        axes=axes, pitch=pitch, axis_periods=tuple(p/f for p, f in zip(pitch, factors)),
+        period=settings.tpms_period_mm, wall=settings.tpms_wall_mm, crop=window,
+        schwartz_weights=settings.schwartz_weights,
+        fitted_crop=fitted_crop_axes(settings, window),
+    )
+    step = 1.0 / 28.0
+    # Use the limits just inside the displayed tile at a fitted repeat seam.
+    margin = 1e-6 if any(plan.fitted_crop) else 0.0
+    sample = np.linspace(margin, 1.0 - margin, 29, dtype=np.float32)
+    field = sample_sheet_field(plan, tuple(sample * p for p in pitch), preview=True)
+    if field.min() >= 0.0 or field.max() < 0.0:
+        return np.empty((0, 3)), np.empty((0, 3), dtype=int)
+    epsilon = 1e-5
+    field = np.where(abs(field) < epsilon, np.copysign(epsilon, field), field)
+    return _extract_surface(field, np.zeros(3), step)
 
 
 def _field_tiles(gyroid, extent, origin):
@@ -117,26 +179,22 @@ def mesh_gyroid(gyroid, edge_beams=()):
     """Extract a closed wall mesh extending past the stock for exact trimming."""
     voxel = gyroid.voxel
     if voxel > min(gyroid.wall, gyroid.period / 8.0):
-        raise ValueError("The gyroid wall is too thin for this voxel size. Decrease Sampling Step or increase Wall Thickness.")
+        raise ValueError("The lattice wall is too thin for this voxel size. Decrease Sampling Step or increase Wall Thickness.")
     origin = (np.floor(np.asarray(gyroid.stock.low, dtype=np.float64) / voxel) - 3.0) * voxel
     upper = np.asarray(gyroid.stock.high, dtype=np.float64) + 3.0 * voxel
     extent = tuple(int(ceil((b - a) / voxel)) + 1 for a, b in zip(origin, upper))
     if prod(extent) > _MAX_FIELD_SAMPLES:
         raise VolumeBudgetError(
-            f"The gyroid field exceeds {_MAX_FIELD_SAMPLES:,} samples. "
+            f"The surface field exceeds {_MAX_FIELD_SAMPLES:,} samples. "
             "Increase Sampling Step or Wall Thickness."
         )
 
     field = np.full(extent, 2.0 * voxel, dtype=np.float32)
     coordinates = tuple((a + voxel * np.arange(n)).astype(np.float32)
                         for a, n in zip(origin, extent))
-    trig = _trig(gyroid, coordinates)
     for region in _field_tiles(gyroid, extent, origin):
-        terms = []
-        for axis, ((sine, cosine), selection) in enumerate(zip(trig, region)):
-            shape = tuple(-1 if index == axis else 1 for index in range(3))
-            terms.append((sine[selection].reshape(shape), cosine[selection].reshape(shape)))
-        field[region] = _wall_distance(gyroid, terms)
+        field[region] = sample_sheet_field(gyroid, tuple(
+            axis[selection] for axis, selection in zip(coordinates, region)))
     if edge_beams:
         _raster_edges(field, origin, voxel, edge_beams)
 
@@ -145,5 +203,5 @@ def mesh_gyroid(gyroid, edge_beams=()):
     field[(field >= 0) & (field < epsilon)] = epsilon
     field[(field < 0) & (field > -epsilon)] = -epsilon
     if not (field < 0).any():
-        raise ValueError("The gyroid wall is too thin to mesh. Decrease Sampling Step or increase Wall Thickness.")
+        raise ValueError("The lattice wall is too thin to mesh. Decrease Sampling Step or increase Wall Thickness.")
     return _extract_surface(field, origin, voxel, max_triangles=_MAX_FIELD_TRIANGLES)

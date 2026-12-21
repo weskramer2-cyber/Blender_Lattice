@@ -1,0 +1,27 @@
+name: Request a Feature
+description: Suggest an improvement to Blender Lattice.
+title: "[Feature] "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: workflow
+    attributes:
+      label: What are you trying to do?
+      description: Describe your workflow and where you get stuck or do extra work.
+    validations:
+      required: true
+  - type: textarea
+    id: proposed_change
+    attributes:
+      label: What would help?
+      description: Describe the change you would like to see.
+    validations:
+      required: true
+  - type: input
+    id: blender_version
+    attributes:
+      label: Blender version
+  - type: input
+    id: extension_version
+    attributes:
+      label: Blender Lattice version

@@ -185,17 +185,45 @@ def _planar_groups(bm, plane_mm, plane_angle, face_layer, feature_layer):
 
 
 def _consolidate(bm, plane_mm, plane_angle, face_layer, feature_layer):
-    # Collect regions before editing so every plane test sees the source facets.
-    groups = list(_planar_groups(bm, plane_mm, plane_angle, face_layer, feature_layer))
-    removed = 0
-    for region, mark in groups:
-        material, smooth = region[0].material_index, region[0].smooth
-        face, = bmesh.ops.dissolve_faces(bm, faces=region, use_verts=False)["region"]
-        face.material_index, face.smooth = material, smooth
-        if face_layer:
-            face[face_layer] = mark
-        removed += len(region) - 1
-    return removed, len(groups)
+    # Dissolve vertex-disjoint patches together to avoid a full-mesh operator setup per patch.
+    batches = []
+    vertex_batches = defaultdict(int)
+    for region, mark in _planar_groups(bm, plane_mm, plane_angle, face_layer, feature_layer):
+        vertices = {vertex for face in region for vertex in face.verts}
+        occupied = 0
+        for vertex in vertices:
+            occupied |= vertex_batches[vertex]
+        available = ~occupied & (occupied + 1)
+        batch_index = available.bit_length() - 1
+        if batch_index == len(batches):
+            batches.append([])
+        batches[batch_index].append((region, mark))
+        for vertex in vertices:
+            vertex_batches[vertex] |= available
+
+    removed = patches = 0
+    for batch in batches:
+        all_faces = []
+        boundaries = []
+        for region, mark in batch:
+            members = set(region)
+            edge, outside = next(
+                (edge, neighbor) for face in region for edge in face.edges
+                for neighbor in edge.link_faces if neighbor not in members
+            )
+            boundaries.append((edge, outside, region[0].material_index, region[0].smooth, mark))
+            all_faces.extend(region)
+        merged = bmesh.ops.dissolve_faces(bm, faces=all_faces, use_verts=False)["region"]
+        if len(merged) != len(batch):
+            raise ValueError("Some planar patches could not be merged safely.")
+        for edge, outside, material, smooth, mark in boundaries:
+            face = next(face for face in edge.link_faces if face != outside)
+            face.material_index, face.smooth = material, smooth
+            if face_layer:
+                face[face_layer] = mark
+        removed += len(all_faces) - len(batch)
+        patches += len(batch)
+    return removed, patches
 
 
 def _triangulate(bm):

@@ -103,6 +103,51 @@ def check_patch_validation(context, source, patch, settings):
     print("PASS independent disconnected patches align and orient, offset patch is rejected")
 
 
+def check_millimeter_import(context, settings):
+    source = create_stock(context)
+    patch = create_patch(context, source)
+    settings.workflow_step = "LATTICE"
+    offset = source.matrix_world.to_3x3() @ Vector((0, 0.00005, 0))
+    import_scale = Matrix.Scale(1000.0, 4)
+    source.matrix_world = import_scale @ source.matrix_world
+    patch.matrix_world = import_scale @ Matrix.Translation(offset) @ patch.matrix_world
+    source.lattice_surface_patch = patch
+    context.view_layer.update()
+    source_matrix, patch_matrix = source.matrix_world.copy(), patch.matrix_world.copy()
+    units = context.scene.unit_settings
+    assert units.scale_length == 1.0
+
+    try:
+        Stock(context, source, settings)
+    except ValueError as exc:
+        assert "Use Millimeter Coordinates" in str(exc), str(exc)
+    else:
+        raise AssertionError("An incorrectly scaled import was accepted")
+    assert units.scale_length == 1.0
+
+    patch.location += source_matrix.to_3x3() @ Vector((0, 0.005, 0))
+    context.view_layer.update()
+    try:
+        Stock(context, source, settings)
+    except ValueError as exc:
+        assert "Check their placement, orientation, and scale" in str(exc), str(exc)
+    else:
+        raise AssertionError("A patch that does not fit at either scale was accepted")
+
+    patch.matrix_world = patch_matrix
+    context.view_layer.update()
+    patch_matrix = patch.matrix_world.copy()
+    assert bpy.ops.lattice.use_millimeter_coordinates() == {"FINISHED"}
+    assert abs(units.scale_length - 0.001) < 1e-9 and units.length_unit == "MILLIMETERS"
+    assert source.matrix_world == source_matrix and patch.matrix_world == patch_matrix
+    assert bpy.ops.lattice.preview() == {"FINISHED"}
+    state, stale = preview_state(context, source)
+    assert state.patch_faces == 8 and not stale
+    units.scale_length = 1.0
+    assert preview_state(context, source) == (state, True)
+    print("PASS millimeter imports get a unit correction, shifted imports are rejected, and a scale change invalidates preview")
+
+
 def marked_faces(mesh):
     return {index for index, flag in enumerate(mesh.attributes[PRESERVE_ATTRIBUTE].data) if flag.value}
 
@@ -260,5 +305,6 @@ if __name__ == "__main__":
         context.scene.unit_settings.system = "METRIC"
         context.scene.unit_settings.scale_length = 1.0
         checks(context, context.scene.lattice_settings)
+        check_millimeter_import(context, context.scene.lattice_settings)
     finally:
         blender_lattice.unregister()
